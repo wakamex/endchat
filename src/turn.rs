@@ -236,6 +236,7 @@ fn run_args(engine: &Engine, prompt_file: PathBuf, parts: bool, label: u64, effo
         workdir: if t.native { t.workdir.clone() } else { None },
         native_state: t.native,
         claude_settings: claude_settings(t),
+        uncached: false,
     }
 }
 
@@ -786,6 +787,7 @@ mod tests {
         let prompt = runs[1]["prompt"].as_str().unwrap();
         assert!(prompt.contains("0|user: first\n1|agent: One.\n</chat>\n<state>\ndate: 2026-10-19T09:00:00Z\n</state>\nsecond"), "{prompt}");
         assert_eq!(runs[1]["marks"], 1);
+        assert_eq!(runs[1]["uncached"], false, "a turn reads the history the previous turn cached");
         assert!(runs[1]["system"].is_null());
         let args: Vec<&str> = runs[1]["args"].as_array().unwrap().iter().filter_map(|a| a.as_str()).collect();
         assert!(!args.contains(&"--tools") && !args.contains(&"--system-prompt-file"), "{args:?}");

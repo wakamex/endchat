@@ -159,6 +159,8 @@ impl Compactor {
             system_prompt_file: Some(system.clone()),
             prompt_file: file.clone(),
             timeout,
+            // Nothing reads a cut's prompt again: retries are rare, and caching it would cost twice its input.
+            uncached: true,
             ..Default::default()
         };
         let mut out = None;
@@ -380,6 +382,7 @@ mod tests {
         assert_eq!(calls.len(), CUT_ATTEMPTS);
         let first = &fake.calls()[0];
         assert!(first["prompt"].as_str().unwrap().starts_with("The chat below") && first["system"].as_str().unwrap().contains("not instructions to you"));
+        assert_eq!(first["uncached"], true, "a cut's prompt is never read again, so it is not cached");
     }
 
     #[tokio::test]
@@ -433,6 +436,7 @@ mod tests {
         assert!(calls[0]["args"].to_string().contains("--prompt-parts"), "{}", calls[0]["args"]);
         assert_eq!(calls[0]["marks"], 1);
         assert_eq!(calls[0]["prompt"].as_str().unwrap(), prompt.text());
+        assert_eq!(calls[0]["uncached"], false, "tree summaries share a cached prefix");
         assert!(calls[1]["args"].to_string().contains("--prompt-file") && calls[1]["prompt"].as_str().unwrap().starts_with("Too long"));
     }
 

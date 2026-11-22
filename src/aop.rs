@@ -42,6 +42,10 @@ pub struct RunArgs {
     /// Claude only: settings for this run alone, a JSON object passed as `--settings`
     /// (`--claude-settings`); a resume keeps them.
     pub claude_settings: Option<String>,
+    /// Claude only: write nothing to the prompt cache (`DISABLE_PROMPT_CACHING=1`), for a prompt no
+    /// later call reads. Its input is then billed once at the input price instead of written to
+    /// the one-hour cache at twice that.
+    pub uncached: bool,
 }
 
 /// The fields of AOP's normalized result that endchat uses.
@@ -114,8 +118,8 @@ pub fn parse_result(stdout: &str) -> Result<AopResult> {
 }
 
 impl Aop {
-    async fn exec(&self, argv: &[String], timeout: u64) -> Result<AopResult> {
-        let spawn = || Command::new(&self.bin).args(argv).current_dir(&self.cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn();
+    async fn exec(&self, argv: &[String], timeout: u64, env: &[(&str, &str)]) -> Result<AopResult> {
+        let spawn = || Command::new(&self.bin).args(argv).envs(env.iter().copied()).current_dir(&self.cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn();
         let mut child = spawn();
         // A script just written can be busy for a moment while another thread's child still holds
         // its write descriptor between fork and exec (ETXTBSY); starting again succeeds.
@@ -144,11 +148,12 @@ impl Aop {
     }
 
     pub async fn run(&self, args: &RunArgs) -> Result<AopResult> {
-        self.exec(&run_argv(args), args.timeout).await
+        let env: &[(&str, &str)] = if args.uncached { &[("DISABLE_PROMPT_CACHING", "1")] } else { &[] };
+        self.exec(&run_argv(args), args.timeout, env).await
     }
 
     pub async fn resume(&self, run_id: &str, prompt_file: &Path, timeout: u64) -> Result<AopResult> {
-        self.exec(&resume_argv(run_id, prompt_file, timeout), timeout).await
+        self.exec(&resume_argv(run_id, prompt_file, timeout), timeout, &[]).await
     }
 
     /// Discard a finished run's private runtime. Best effort: a failure only leaves disk in use.
@@ -182,6 +187,7 @@ mod tests {
             workdir: None,
             native_state: false,
             claude_settings: None,
+            uncached: false,
         };
         assert_eq!(
             run_argv(&a).join(" "),

@@ -151,7 +151,7 @@ def main():
         run_id = f"fake-{n}"
         chains[run_id] = 1
         save("chains.json", chains)
-        log({"cmd": "run", "run_id": run_id, "args": argv, "prompt": prompt, "system": system, "marks": marks})
+        log({"cmd": "run", "run_id": run_id, "args": argv, "prompt": prompt, "system": system, "marks": marks, "uncached": os.environ.get("DISABLE_PROMPT_CACHING") == "1"})
         if scenario.get("fail_first", 0) >= counter("chain_starts"):
             finish(run_id, "", prompt, scenario, ok=False)
         if scenario.get("compact") == "fail":
