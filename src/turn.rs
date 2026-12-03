@@ -150,9 +150,9 @@ fn emit(tx: &UnboundedSender<TurnEvent>, e: TurnEvent) {
     let _ = tx.send(e);
 }
 
-/// Accept a user message. If a turn is running it is queued for that turn; otherwise a turn
-/// starts, followed by one for each message queued while it ran, in order, whether or not the
-/// turn before succeeded. Returns the first turn's error.
+/// Accept a user message. If a turn is running it is queued; otherwise a turn starts. When a turn
+/// ends, every message queued while it ran goes into one next turn together, in order, whether or
+/// not the turn before succeeded. Returns the first turn's error.
 pub async fn say(engine: Arc<Engine>, text: String, date: Option<String>, tx: UnboundedSender<TurnEvent>) -> Result<()> {
     {
         // The flag is read and cleared under the inbox lock, so a queued message always has a turn to take it.
@@ -166,10 +166,10 @@ pub async fn say(engine: Arc<Engine>, text: String, date: Option<String>, tx: Un
             return Ok(());
         }
     }
-    let mut next = Some((text, date));
+    let mut batch = vec![(text, date)];
     let mut outcome = Ok(());
-    while let Some((m, d)) = next.take() {
-        let r = run_turn(&engine, &m, d.as_deref(), &tx).await;
+    while !batch.is_empty() {
+        let r = run_turn(&engine, &batch, &tx).await;
         engine.turn_ended(r.is_ok());
         if let Err(e) = r {
             // The next turn sees this turn's steps with no reply; the note says why.
@@ -186,8 +186,8 @@ pub async fn say(engine: Arc<Engine>, text: String, date: Option<String>, tx: Un
             }
         }
         let mut inbox = engine.inbox.lock().expect("inbox lock poisoned");
-        next = inbox.pop_front();
-        if next.is_none() {
+        batch = inbox.drain(..).collect();
+        if batch.is_empty() {
             engine.turn_running.store(false, Ordering::SeqCst);
         }
     }
@@ -418,7 +418,24 @@ fn run_command(engine: &Engine, name: &str, arg: &str) -> String {
     }
 }
 
-async fn run_turn(engine: &Arc<Engine>, text: &str, date: Option<&str>, tx: &UnboundedSender<TurnEvent>) -> Result<()> {
+/// Messages that arrived together, as the model sees them: one alone as it is, several in order.
+fn batch_text(texts: &[String]) -> String {
+    if let [one] = texts {
+        return one.clone();
+    }
+    let mut out = format!("These {} messages arrived one after another, oldest first. Answer them together.\n", texts.len());
+    for t in texts {
+        out += &format!("<message>\n{t}\n</message>\n");
+    }
+    out
+}
+
+/// One turn for a batch of messages: one, or all those queued while the turn before ran. The
+/// state's date is the last message's.
+async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: &UnboundedSender<TurnEvent>) -> Result<()> {
+    let texts: Vec<String> = batch.iter().map(|(t, _)| t.clone()).collect();
+    let text = batch_text(&texts);
+    let date = batch.last().and_then(|(_, d)| d.as_deref());
     let t = &engine.cfg.turn;
     // A raw prompt shows unsummarized messages as they are, so it need not wait for them.
     if !t.raw {
@@ -445,7 +462,7 @@ async fn run_turn(engine: &Arc<Engine>, text: &str, date: Option<&str>, tx: &Unb
     }
     let date = date.map_or_else(now_iso, str::to_owned);
     let tail_of = |body: &str| format!("<state>\ndate: {date}\n{note}{}</state>\n{body}", if note.is_empty() { "" } else { "\n" });
-    let tail = tail_of(text);
+    let tail = tail_of(&text);
     let (prompt, index) = {
         let mut m = engine.mem();
         let prompt = if t.raw {
@@ -457,8 +474,13 @@ async fn run_turn(engine: &Arc<Engine>, text: &str, date: Option<&str>, tx: &Unb
         };
         (prompt, m.log.len())
     };
-    let logged = engine.append(Kind::User, text, None)?;
-    emit(tx, TurnEvent::Accepted(logged[0].i));
+    // Each message is logged on its own, so later turns show them as they came.
+    let mut ids = Vec::new();
+    for t in &texts {
+        let logged = engine.append(Kind::User, t, None)?;
+        emit(tx, TurnEvent::Accepted(logged[0].i));
+        ids.push(logged[0].i);
+    }
     let aop = turn_aop(engine);
     let cleanup = engine.cfg.turn.profile == "sealed";
     let mut runs: Vec<String> = Vec::new();
@@ -473,28 +495,28 @@ async fn run_turn(engine: &Arc<Engine>, text: &str, date: Option<&str>, tx: &Unb
         // message, then what entered the history since the last turn that went through, such as
         // its reply. Each is censored in turn and the turn tried again; a set that does not help is
         // restored, and if none helps the trigger lies further back.
-        let i = logged[0].i;
-        let mut tries = vec![vec![i]];
+        let i = ids[0];
+        let mut tries = vec![ids.clone()];
         let recent = since_last_success(engine, i)?;
         if !recent.is_empty() {
             tries.push(recent);
         }
-        for ids in tries {
+        for set in tries {
             let r = result.as_ref().expect("refused");
             runs.push(r.run_id.clone());
             engine.record_calls("turn", &[Call { run_id: r.run_id.clone(), model: r.model.clone(), usage: r.usage, ok: false }]);
-            crate::censor::censor(&mut engine.mem(), &ids)?;
-            let shown = if ids.contains(&i) { crate::censor::notice(i) } else { text.to_owned() };
+            crate::censor::censor(&mut engine.mem(), &set)?;
+            let shown = batch_text(&ids.iter().zip(&texts).map(|(id, t)| if set.contains(id) { crate::censor::notice(*id) } else { t.clone() }).collect::<Vec<_>>());
             let retry = crate::raw::prompt_to(&mut engine.mem(), &lim, &tail_of(&shown), i)?;
             let file = write_prompt(engine, &if parts { retry.parts_json() } else { retry.text() })?;
             (result, skip) = live(engine, tx, &retry.text(), aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
             let _ = std::fs::remove_file(&file);
             cleared = !refused(&result);
-            eprintln!("endchat: a turn was refused by the model's safeguards; without messages {ids:?} it was {}", if cleared { "not, so they stay censored" } else { "too" });
+            eprintln!("endchat: a turn was refused by the model's safeguards; without messages {set:?} it was {}", if cleared { "not, so they stay censored" } else { "too" });
             if cleared {
                 break;
             }
-            crate::censor::release(&mut engine.mem(), &ids)?;
+            crate::censor::release(&mut engine.mem(), &set)?;
         }
     }
     let mut outcome = Ok(());
@@ -1043,6 +1065,31 @@ mod tests {
         assert_eq!(runs.len(), 2, "each turn is a fresh run");
         assert!(runs[1]["prompt"].as_str().unwrap().contains("</state>\nand another thing"));
         assert!(runs[1]["prompt"].as_str().unwrap().contains("agent: First answer."), "the second turn's view holds the first turn");
+    }
+
+    #[tokio::test]
+    async fn messages_queued_during_a_turn_are_answered_together_in_one_turn() {
+        let fake = FakeAop::new(json!({"turn_replies": ["First answer.", "Both answered."]}));
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(&fake, d.path());
+        {
+            let mut inbox = e.inbox.lock().unwrap();
+            inbox.push_back(("bro it's literally always claims".into(), None));
+            inbox.push_back(("that's the whole exercise".into(), Some("2026-12-03T08:49:21Z".into())));
+        }
+        let (tx, rx) = unbounded_channel();
+        say(e.clone(), "write down all the things".into(), None, tx).await.unwrap();
+        let events = collect(rx).await;
+        assert_eq!(events.iter().filter(|x| matches!(x, TurnEvent::Agent(_))).count(), 2, "{events:?}");
+        let runs: Vec<_> = fake.calls().into_iter().filter(|c| c["cmd"] == "run").collect();
+        assert_eq!(runs.len(), 2, "the two queued messages share one turn");
+        let p = runs[1]["prompt"].as_str().unwrap();
+        assert!(p.contains("date: 2026-12-03T08:49:21Z"), "the state carries the last message's date");
+        assert!(p.contains("These 2 messages arrived one after another, oldest first. Answer them together.\n<message>\nbro it's literally always claims\n</message>\n<message>\nthat's the whole exercise\n</message>\n"), "{p}");
+        let mut m = e.mem();
+        let users: Vec<String> = (0..m.log.len()).map(|i| m.log.get(i).unwrap()).filter(|x| x.kind == Kind::User).map(|x| x.text).collect();
+        assert_eq!(users, ["write down all the things", "bro it's literally always claims", "that's the whole exercise"], "each message is logged on its own");
+        assert!(!e.turn_running.load(Ordering::SeqCst) && e.inbox.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
