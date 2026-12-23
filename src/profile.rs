@@ -178,6 +178,31 @@ impl Hooks {
     }
 }
 
+/// Pictures attached to user messages, shown to the model in raw profiles. See `src/images.rs`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Images {
+    /// Directories attachments are loaded from; none turns pictures off.
+    pub dirs: Vec<PathBuf>,
+    /// Pictures from before a turn's new messages that it still shows.
+    pub recent: usize,
+    /// The largest picture file shown.
+    pub max_bytes: u64,
+}
+
+impl Default for Images {
+    fn default() -> Self {
+        // The API takes pictures up to 5 MB once base64-encoded.
+        Self { dirs: Vec::new(), recent: 3, max_bytes: 3_750_000 }
+    }
+}
+
+impl Images {
+    pub fn on(&self) -> bool {
+        !self.dirs.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -188,11 +213,12 @@ pub struct Config {
     pub turn: Turn,
     pub limits: Limits,
     pub hooks: Hooks,
+    pub images: Images,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { aop_bin: "aop".into(), system_prompt: None, compactor: Compactor::default(), turn: Turn::default(), limits: Limits::default(), hooks: Hooks::default() }
+        Self { aop_bin: "aop".into(), system_prompt: None, compactor: Compactor::default(), turn: Turn::default(), limits: Limits::default(), hooks: Hooks::default(), images: Images::default() }
     }
 }
 
@@ -222,6 +248,9 @@ impl Config {
         }
         if cfg.hooks.tries == 0 || cfg.hooks.timeout == 0 {
             return msg("hooks.tries and hooks.timeout must be positive");
+        }
+        if cfg.images.on() && (!cfg.turn.raw || !cfg.turn.prompt_parts) {
+            return msg("images.dirs needs turn.raw = true and turn.prompt_parts = true");
         }
         if !cfg.compactor.tree && !cfg.turn.raw {
             return msg("compactor.tree = false needs turn.raw = true");
@@ -287,5 +316,7 @@ mod tests {
         assert_eq!((c.compactor.model.as_str(), c.compactor.workers), ("x", 8));
         fs::write(d.path().join("config.toml"), "[turn]\neffort_control = true\n").unwrap();
         assert!(Config::load(d.path()).unwrap_err().to_string().contains("unfinished"), "effort control is off until it has a cache policy");
+        fs::write(d.path().join("config.toml"), "[images]\ndirs = [\"/x\"]\n").unwrap();
+        assert!(Config::load(d.path()).unwrap_err().to_string().contains("turn.raw"), "pictures are shown only in raw prompts");
     }
 }

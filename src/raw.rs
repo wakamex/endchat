@@ -25,6 +25,8 @@ pub struct Limits {
     pub stub_chars: usize,
     pub high: usize,
     pub low: usize,
+    /// Show attachment lines in user messages without their paths (`crate::images`).
+    pub pictures: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -57,6 +59,9 @@ fn entry(m: &Message, call: Option<&Message>, lim: &Limits) -> String {
             Some(c) => format!("{}|echo: [stub: {chars} characters returned by {} in message {}]\n", m.i, c.text.split_whitespace().next().unwrap_or("the call"), c.i),
             None => format!("{}|echo: [stub: {chars} characters returned by an earlier call]\n", m.i),
         };
+    }
+    if lim.pictures && m.kind == Kind::User {
+        return format!("{}|user: {}\n", m.i, crate::images::label(&m.text, m.i).0);
     }
     format!("{}|{}: {}\n", m.i, m.kind.as_str(), m.text)
 }
@@ -157,6 +162,13 @@ pub fn save_cut(dir: &Path, cut: u64, summary: &str) -> Result<()> {
     Ok(())
 }
 
+/// The last `n` pictures in the history the prompt up to message `end` shows.
+pub fn pictures(mem: &mut Memory, end: u64, n: usize) -> Result<Vec<crate::images::Pic>> {
+    let from = saved(&mem.dir).cut.min(end);
+    let mut pics: Vec<_> = messages(mem, from, end)?.iter().filter(|m| m.kind == Kind::User).flat_map(|m| crate::images::label(&m.text, m.i).1).collect();
+    Ok(pics.split_off(pics.len().saturating_sub(n)))
+}
+
 pub fn prompt(mem: &mut Memory, lim: &Limits, tail: &str) -> Result<Prompt> {
     let end = mem.log.len();
     prompt_to(mem, lim, tail, end)
@@ -198,7 +210,7 @@ mod tests {
         Memory::open(dir, &limits(), 2).unwrap()
     }
 
-    const LIM: Limits = Limits { stub_chars: 50, high: 100_000, low: 50_000 };
+    const LIM: Limits = Limits { stub_chars: 50, high: 100_000, low: 50_000, pictures: false };
 
     fn turn(m: &mut Memory, user: &str, result: &str) {
         m.append(Kind::User, user, None).unwrap();
@@ -254,8 +266,8 @@ mod tests {
             m.append(Kind::User, &format!("question {k}"), None).unwrap();
             m.append(Kind::Agent, &long(3000), Some("r")).unwrap();
         }
-        let lim = Limits { stub_chars: 1000, high: 60_000, low: 30_000 };
-        assert!(due_cut(&mut m, &Limits { stub_chars: 1000, high: 600_000, low: 300_000 }).unwrap().is_none());
+        let lim = Limits { stub_chars: 1000, high: 60_000, low: 30_000, pictures: false };
+        assert!(due_cut(&mut m, &Limits { stub_chars: 1000, high: 600_000, low: 300_000, pictures: false }).unwrap().is_none());
         let (cut, input) = due_cut(&mut m, &lim).unwrap().unwrap();
         assert!(cut % 2 == 0 && cut > 0, "the cut lands on a user message: {cut}");
         assert!(input.starts_with("0|user: question 0\n") && input.ends_with(&format!("{}|agent: {}\n", cut - 1, long(3000))));
@@ -304,7 +316,7 @@ mod tests {
         for _ in 0..10 {
             m.append(Kind::Agent, &long(1000), Some("r")).unwrap();
         }
-        let lim = Limits { stub_chars: 1000, high: 60_000, low: 10_000 };
+        let lim = Limits { stub_chars: 1000, high: 60_000, low: 10_000, pictures: false };
         assert_eq!(due_cut(&mut m, &lim).unwrap().unwrap().0, 40);
     }
 
@@ -332,7 +344,7 @@ mod tests {
         let mut m = mem(d.path());
         turn(&mut m, "first", &"a".repeat(2_000));
         turn(&mut m, "second", &"b".repeat(2_000));
-        let lim = Limits { stub_chars: 50, high: 1_000, low: 500 };
+        let lim = Limits { stub_chars: 50, high: 1_000, low: 500, pictures: false };
         assert!(due_cut(&mut m, &lim).unwrap().is_none(), "stubbed entries fit under high");
     }
 

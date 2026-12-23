@@ -88,6 +88,11 @@ raw_low = 160000     # what the cut leaves word for word
 tries = 3            # runs a turn may make for rejected replies, counting the first
 timeout = 30         # seconds each hook call may take
 history = 40         # recent messages given to each hook call
+
+[images]             # see Pictures below; off while dirs is empty
+dirs = []            # directories attached pictures are loaded from
+recent = 3           # pictures from earlier messages each turn still shows
+max_bytes = 3750000  # the largest picture file shown
 ```
 
 `instructions.md` in the profile directory is appended to the system prompt: who you are and how you want work done.
@@ -117,6 +122,14 @@ The check runs after a turn's run, before anything the run did is logged or show
 A hook that cannot run, exits with an error, takes longer than `hooks.timeout` or prints anything else leaves the turn silent: no reply and no note in the history, the error in the server log and as `last_error` in `endchat status`, and the turn marked failed in `turns.jsonl`. A run that fails on its own still leaves its note, as without hooks. With either hook set, a message sent during a turn waits for the next turn, so it goes through the gate.
 
 Every decision, every rejected or replaced draft with its reason, and every draft held when a run failed goes to `hooks.jsonl`. No prompt includes that file, so the model never sees a draft it was not allowed to send.
+
+### Pictures
+
+With `images.dirs` set, a raw profile shows the model the pictures attached to its messages, with no tool. [Panetone](https://github.com/wakamex/panetone) adds one line per attachment to a message, `[attached TYPE: PATH]`. The model never sees such a path: in the history, the new message and zoom results, a picture's line reads `[picture ID.K]`, the Kth picture of message ID, and any other attachment reads `[attached TYPE]`. The log keeps the line as it came.
+
+Each turn's prompt ends with a `<pictures>` section after the new message: the pictures of the turn's messages and the last `images.recent` pictures before them in the history, each named and followed by the image, sent through `aop --prompt-parts`. Older pictures are only mentioned by name. The section follows the cached history, so a picture leaving it never changes the cached prefix.
+
+A picture is loaded only from a file inside one of `images.dirs` once symlinks are resolved, since anyone in a chat can type a line that looks like an attachment, and only when it is a PNG, JPEG, GIF or WebP file no larger than `images.max_bytes`, judged by its first bytes. A picture that cannot be loaded is a one-line remark in its place, such as `[picture 7.1] cannot be shown: it is not an attachment this chat received.`, and the turn goes on. With `compactor.tree = true` the compactor also summarizes each message with its path in it, and zoom shows those summaries with attachment lines removed but cannot catch a path a summary rewords, so a picture profile is best run with `compactor.tree = false`.
 
 ## Context management compared with Claude Code
 
@@ -168,6 +181,7 @@ system-prompt.txt       the system prompt in use
 
 - Turns call `zoom` and `date` as text lines because AOP cannot yet relay a tool server into a run. See decision 1.
 - Only the Claude harness is supported for turns.
+- Pictures need an AOP whose `--prompt-parts` takes image parts, written as `{"image": {"media_type": "image/png", "data": "BASE64"}}` between text parts.
 - The default turn profile is `sealed`: the model can read the chat's memory but touches no files.
 - `prompts/system.md` follows the UniiChat prompt and is under the Apache License 2.0. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

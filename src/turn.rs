@@ -417,6 +417,10 @@ fn answer(engine: &Engine, call: &ToolCall) -> String {
     let r = match call {
         ToolCall::Ext { name, arg } => return run_command(engine, name, arg),
         _ if !engine.cfg.turn.zoom => return "error: zoom and date are not available in this chat".to_owned(),
+        ToolCall::Zoom { id, n, offset } if engine.cfg.images.on() => {
+            // A single message is labelled as the history labels it; a summary line has no message.
+            engine.mem().zoom(*id, *n, *offset).map(|z| if *n == 1 { crate::images::label(&z, *id).0 } else { crate::images::scrub(&z) })
+        }
         ToolCall::Zoom { id, n, offset } => engine.mem().zoom(*id, *n, *offset),
         ToolCall::Date { id } => engine.mem().date(*id),
     };
@@ -481,6 +485,31 @@ fn release(engine: &Engine, tx: &UnboundedSender<TurnEvent>, held: Vec<Held>, wi
     Ok(())
 }
 
+/// The log index each of `texts` will get when logged from `index` on, one per page.
+fn upcoming(index: u64, texts: &[String]) -> Vec<u64> {
+    let mut i = index;
+    texts
+        .iter()
+        .map(|t| {
+            let id = i;
+            i += crate::log::paginate(t).len() as u64;
+            id
+        })
+        .collect()
+}
+
+/// `texts` shown with their attachment lines labelled as messages `ids`, and the pictures a turn
+/// shows: `earlier` ones from the history, then those of `texts`.
+fn labelled(texts: &[String], ids: &[u64], earlier: &[crate::images::Pic]) -> (Vec<String>, Vec<crate::images::Pic>) {
+    let mut pics = earlier.to_vec();
+    let shown = texts.iter().zip(ids).map(|(t, id)| {
+        let (shown, mine) = crate::images::label(t, *id);
+        pics.extend(mine);
+        shown
+    }).collect();
+    (shown, pics)
+}
+
 fn log_users(engine: &Engine, tx: &UnboundedSender<TurnEvent>, texts: &[String]) -> Result<Vec<u64>> {
     let mut ids = Vec::new();
     for t in texts {
@@ -525,7 +554,6 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
             }
         }
     }
-    let text = batch_text(&texts);
     let date = batch.last().and_then(|(_, d)| d.as_deref());
     let t = &engine.cfg.turn;
     // A raw prompt shows unsummarized messages as they are, so it need not wait for them.
@@ -533,7 +561,7 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
         wait_for_summaries(engine).await;
     }
     let l = &engine.cfg.limits;
-    let lim = crate::raw::Limits { stub_chars: t.stub_chars, high: l.raw_high, low: l.raw_low };
+    let lim = crate::raw::Limits { stub_chars: t.stub_chars, high: l.raw_high, low: l.raw_low, pictures: engine.cfg.images.on() };
     if t.raw {
         // A cut summarizes the history it removes; until that summary exists the history stays whole.
         let due = crate::raw::due_cut(&mut engine.mem(), &lim)?;
@@ -553,9 +581,13 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
     }
     let date = date.map_or_else(now_iso, str::to_owned);
     let tail_of = |body: &str| format!("<state>\ndate: {date}\n{note}{}</state>\n{body}", if note.is_empty() { "" } else { "\n" });
-    let tail = tail_of(&text);
-    let (prompt, index) = {
+    let images = &engine.cfg.images;
+    let (prompt, index, mut pics) = {
         let mut m = engine.mem();
+        let index = m.log.len();
+        // With pictures on, each message is shown with the ids it will be logged under.
+        let (shown, pics) = if images.on() { labelled(&texts, &upcoming(index, &texts), &crate::raw::pictures(&mut m, index, images.recent)?) } else { (texts.clone(), Vec::new()) };
+        let tail = tail_of(&batch_text(&shown));
         let prompt = if t.raw {
             crate::raw::prompt(&mut m, &lim, &tail)?
         } else if t.view {
@@ -563,20 +595,24 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
         } else {
             crate::memory::view_prompt(&[], &tail)
         };
-        (prompt, m.log.len())
+        (prompt, index, pics)
     };
     // Each message is logged on its own, so later turns show them as they came.
     let ids = log_users(engine, tx, &texts)?;
+    if images.on() && ids != upcoming(index, &texts) {
+        eprintln!("endchat: the turn's messages were logged as {ids:?}, not as their pictures were numbered");
+    }
     let aop = turn_aop(engine);
     let cleanup = engine.cfg.turn.profile == "sealed";
     let mut runs: Vec<String> = Vec::new();
     let parts = engine.cfg.turn.prompt_parts && prompt.has_mark();
+    let payload = |p: &crate::memory::Prompt, pics: &[crate::images::Pic]| if !parts { p.text() } else if images.on() { crate::images::parts_json(images, p, pics) } else { p.parts_json() };
     let check = engine.cfg.hooks.check.clone();
     if check.is_some() {
         hold(engine);
     }
     // What the run was sent, for another try after a rejected draft.
-    let mut sent = (if parts { prompt.parts_json() } else { prompt.text() }, prompt.text());
+    let mut sent = (payload(&prompt, &pics), prompt.text());
     let file = write_prompt(engine, &sent.0)?;
     let (mut result, mut skip) = start(engine, tx, &prompt.text(), aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
     let _ = std::fs::remove_file(&file);
@@ -598,9 +634,16 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
             runs.push(r.run_id.clone());
             engine.record_calls("turn", &[Call { run_id: r.run_id.clone(), model: r.model.clone(), usage: r.usage, ok: false }]);
             crate::censor::censor(&mut engine.mem(), &set)?;
-            let shown = batch_text(&ids.iter().zip(&texts).map(|(id, t)| if set.contains(id) { crate::censor::notice(*id) } else { t.clone() }).collect::<Vec<_>>());
-            let retry = crate::raw::prompt_to(&mut engine.mem(), &lim, &tail_of(&shown), i)?;
-            sent = (if parts { retry.parts_json() } else { retry.text() }, retry.text());
+            let kept: Vec<String> = ids.iter().zip(&texts).map(|(id, t)| if set.contains(id) { crate::censor::notice(*id) } else { t.clone() }).collect();
+            let shown = if images.on() {
+                let (shown, now) = labelled(&kept, &ids, &crate::raw::pictures(&mut engine.mem(), i, images.recent)?);
+                pics = now;
+                shown
+            } else {
+                kept
+            };
+            let retry = crate::raw::prompt_to(&mut engine.mem(), &lim, &tail_of(&batch_text(&shown)), i)?;
+            sent = (payload(&retry, &pics), retry.text());
             let file = write_prompt(engine, &sent.0)?;
             (result, skip) = start(engine, tx, &retry.text(), aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
             let _ = std::fs::remove_file(&file);
@@ -662,7 +705,8 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
             let queued: Vec<(String, Option<String>)> = if engine.cfg.hooks.any() { Vec::new() } else { engine.inbox.lock().expect("inbox lock poisoned").drain(..).collect() };
             for (q, _) in queued {
                 // Logged with the run it reached, so it does not count as the start of a turn.
-                engine.append(Kind::User, &q, Some(&r.run_id))?;
+                let logged = engine.append(Kind::User, &q, Some(&r.run_id))?;
+                let q = if engine.cfg.images.on() { crate::images::label(&q, logged[0].i).0 } else { q };
                 next += &format!("The user sent this while you worked:\n{q}\n");
             }
             let file = write_prompt(engine, &next)?;
@@ -1198,6 +1242,59 @@ mod tests {
         assert!(resumes.iter().all(|c| !c["prompt"].as_str().unwrap().contains("meanwhile")));
         let side = hook_log(d.path());
         assert_eq!(side.lines().count(), 2, "both messages went through the gate: {side}");
+    }
+
+    fn picture_engine(fake: &FakeAop, dir: &std::path::Path, inbox: &std::path::Path, recent: usize) -> Arc<Engine> {
+        let mut cfg = Config::default();
+        cfg.aop_bin = fake.aop().bin;
+        cfg.turn.raw = true;
+        cfg.images.dirs = vec![inbox.to_owned()];
+        cfg.images.recent = recent;
+        Engine::open(dir, cfg).unwrap()
+    }
+
+    const PNG: [u8; 10] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0];
+
+    #[tokio::test]
+    async fn attached_pictures_reach_the_model_as_images_without_their_paths() {
+        let fake = FakeAop::new(json!({"turn_replies": ["Nice.", "Looking.\nzoom(0, 1)", "The left one is red.", "Ok."]}));
+        let d = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        std::fs::write(inbox.path().join("a.png"), PNG).unwrap();
+        std::fs::write(d.path().join("secret.png"), PNG).unwrap();
+        let e = picture_engine(&fake, &d.path().join("p"), inbox.path(), 1);
+        let at = |name: &str| inbox.path().join(name).display().to_string();
+        say_all(&e, &[&format!("look\n[attached image/png: {}]", at("a.png")), "what about the one on the left?"]).await;
+        say_all(&e, &[&format!("and this\n[attached image/png: {}]\n[attached image/png: {}]", d.path().join("secret.png").display(), at("a.png"))]).await;
+        let runs: Vec<_> = fake.calls().into_iter().filter(|c| c["cmd"] != "cleanup").collect();
+        let secret = d.path().display().to_string();
+        for r in &runs {
+            let p = r["prompt"].as_str().unwrap();
+            assert!(!p.contains(&inbox.path().display().to_string()) && !p.contains(&secret), "a path reached the model: {p}");
+        }
+        assert!(runs[0]["prompt"].as_str().unwrap().ends_with("look\n[picture 0.1]\n<pictures>\nThe pictures attached to the newest messages and the last few before them, each after its name. Older pictures are only mentioned by name.\n[picture 0.1]\n\n</pictures>"));
+        assert_eq!((runs[0]["images"].clone(), runs[0]["image_after"].clone()), (json!(["image/png"]), json!(["[picture 0.1]\n"])));
+        let second = runs[1]["prompt"].as_str().unwrap();
+        assert!(second.contains("0|user: look\n[picture 0.1]\n"), "{second}");
+        assert_eq!(runs[1]["images"], json!(["image/png"]), "the last picture stays visible a message later");
+        assert_eq!(runs[2]["cmd"], "resume");
+        assert!(runs[2]["prompt"].as_str().unwrap().contains("user: look\n[picture 0.1]"), "zoom shows the label: {}", runs[2]["prompt"]);
+        let third = runs[3]["prompt"].as_str().unwrap();
+        assert!(third.contains("[picture 0.1]\n"), "an older picture is still mentioned");
+        assert_eq!(runs[3]["image_after"], json!(["[picture 0.1]\n", "[picture 7.2]\n"]), "recent = 1 keeps one earlier picture");
+        assert!(third.contains("[picture 7.1] cannot be shown: it is not an attachment this chat received."), "{third}");
+        assert!(texts(&e)[0].contains(&at("a.png")), "the log keeps the path");
+    }
+
+    #[tokio::test]
+    async fn a_profile_without_pictures_sends_attachment_lines_as_before() {
+        let fake = FakeAop::new(json!({}));
+        let d = tempfile::tempdir().unwrap();
+        let e = raw_engine(&fake, d.path());
+        say_all(&e, &["look\n[attached image/png: /x/a.png]"]).await;
+        let run = &fake.calls()[0];
+        assert!(run["prompt"].as_str().unwrap().ends_with("look\n[attached image/png: /x/a.png]"));
+        assert_eq!(run["images"], json!([]));
     }
 
     #[tokio::test]

@@ -55,8 +55,11 @@ impl Prompt {
 
     /// The JSON list `aop --prompt-parts` reads.
     pub fn parts_json(&self) -> String {
-        let parts: Vec<serde_json::Value> = self.0.iter().map(|(t, c)| if *c { serde_json::json!({"text": t, "cache": true}) } else { serde_json::json!({"text": t}) }).collect();
-        serde_json::Value::Array(parts).to_string()
+        serde_json::Value::Array(self.parts_values()).to_string()
+    }
+
+    pub fn parts_values(&self) -> Vec<serde_json::Value> {
+        self.0.iter().map(|(t, c)| if *c { serde_json::json!({"text": t, "cache": true}) } else { serde_json::json!({"text": t}) }).collect()
     }
 }
 

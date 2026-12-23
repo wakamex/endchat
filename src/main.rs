@@ -8,6 +8,7 @@ mod engine;
 mod error;
 mod events;
 mod hooks;
+mod images;
 #[cfg(test)]
 mod live;
 mod log;
@@ -266,7 +267,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 raw::save_cut(&dir, 0, &std::fs::read_to_string(f)?)?;
             }
             let l = &engine.cfg.limits;
-            let lim = raw::Limits { stub_chars: engine.cfg.turn.stub_chars, high: l.raw_high, low: l.raw_low };
+            let lim = raw::Limits { stub_chars: engine.cfg.turn.stub_chars, high: l.raw_high, low: l.raw_low, pictures: engine.cfg.images.on() };
             let due = raw::due_cut(&mut engine.mem(), &lim)?;
             let Some((cut, chat)) = due else {
                 println!("no cut is due: the raw history is under raw_high");

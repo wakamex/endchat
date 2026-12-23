@@ -134,16 +134,24 @@ def main():
     chains = load("chains.json", {})
     if cmd == "run":
         opts, pos = parse(argv)
-        validate_with_real_aop(argv)
+        parts = json.load(open(opts["--prompt-parts"])) if "--prompt-parts" in opts else []
+        images = [p["image"] for p in parts if "image" in p]
+        # AOP does not yet take image parts, so a run that sends them is checked here alone.
+        if not images:
+            validate_with_real_aop(argv)
+        for image in images:
+            if set(image) != {"media_type", "data"} or not image["data"]:
+                die("fake aop: an image part needs media_type and data")
         if "--prompt-file" not in opts and "--prompt-parts" not in opts:
             die("fake aop: --prompt-file or --prompt-parts is required")
         marks = 0
         if "--prompt-parts" in opts:
-            parts = json.load(open(opts["--prompt-parts"]))
             marks = sum(1 for p in parts if p.get("cache"))
             if marks > 1:
                 die("fake aop: at most one prompt block may be cached")
-            prompt = "".join(p["text"] for p in parts)
+            if any(("text" in p) == ("image" in p) for p in parts):
+                die("fake aop: each part is text or an image")
+            prompt = "".join(p.get("text", "") for p in parts)
         else:
             prompt = open(opts["--prompt-file"]).read()
         system = open(opts["--system-prompt-file"]).read() if "--system-prompt-file" in opts else None
@@ -151,7 +159,7 @@ def main():
         run_id = f"fake-{n}"
         chains[run_id] = 1
         save("chains.json", chains)
-        log({"cmd": "run", "run_id": run_id, "args": argv, "prompt": prompt, "system": system, "marks": marks, "uncached": os.environ.get("DISABLE_PROMPT_CACHING") == "1"})
+        log({"cmd": "run", "run_id": run_id, "args": argv, "prompt": prompt, "system": system, "marks": marks, "images": [i["media_type"] for i in images], "image_after": [parts[k - 1].get("text", "") for k, p in enumerate(parts) if "image" in p], "uncached": os.environ.get("DISABLE_PROMPT_CACHING") == "1"})
         if scenario.get("fail_first", 0) >= counter("chain_starts"):
             finish(run_id, "", prompt, scenario, ok=False)
         if scenario.get("compact") == "fail":
