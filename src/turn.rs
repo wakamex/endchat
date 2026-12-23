@@ -8,6 +8,8 @@ use crate::aop::{AopResult, RunArgs};
 use crate::compact::Call;
 use crate::engine::Engine;
 use crate::error::{Result, msg};
+use crate::hooks::{Held, Verdict};
+use serde_json::json;
 use crate::events::{Event, parse_claude};
 use crate::log::Kind;
 use crate::util::now_iso;
@@ -170,7 +172,14 @@ pub async fn say(engine: Arc<Engine>, text: String, date: Option<String>, tx: Un
     let mut outcome = Ok(());
     while !batch.is_empty() {
         let r = run_turn(&engine, &batch, &tx).await;
-        engine.turn_ended(r.is_ok());
+        discard_held(&engine);
+        engine.turn_ended(matches!(r, Ok(Ended::Done)));
+        if let Ok(Ended::HookFailed(e)) = &r {
+            // Silent: a failed hook leaves no note, since the chat would read it as part of its own turn.
+            eprintln!("endchat: {e}; the turn stays silent");
+            engine.set_error(format!("turn silent: {e}"));
+            emit(&tx, TurnEvent::Error(e.clone()));
+        }
         if let Err(e) = r {
             // The next turn sees this turn's steps with no reply; the note says why.
             let why = e.to_string();
@@ -267,6 +276,10 @@ fn turn_aop(engine: &Engine) -> crate::aop::Aop {
 }
 
 fn log(engine: &Engine, tx: &UnboundedSender<TurnEvent>, kind: Kind, text: &str, run: &str) -> Result<()> {
+    if let Some(held) = engine.hold.lock().expect("hold lock poisoned").as_mut() {
+        held.push(Held { kind, text: text.to_owned(), run: run.to_owned() });
+        return Ok(());
+    }
     engine.append(kind, text, Some(run))?;
     emit(
         tx,
@@ -418,6 +431,66 @@ fn run_command(engine: &Engine, name: &str, arg: &str) -> String {
     }
 }
 
+/// How a turn that did not fail ended.
+#[derive(Debug)]
+enum Ended {
+    /// It replied, or chose not to: the gate skipped it, or the check rejected every draft.
+    Done,
+    /// A hook failed, so the turn was left silent.
+    HookFailed(String),
+}
+
+/// Run an AOP call, logging its steps live unless the turn is checked: a checked turn's steps are
+/// held until its reply is accepted, and following a run live could pick up an earlier try's run
+/// record, which has the same prompt.
+async fn start<F: std::future::Future<Output = Result<AopResult>>>(engine: &Arc<Engine>, tx: &UnboundedSender<TurnEvent>, prompt: &str, run: F) -> (Result<AopResult>, usize) {
+    if engine.cfg.hooks.check.is_some() { (run.await, 0) } else { live(engine, tx, prompt, run).await }
+}
+
+/// Start holding what the turn logs.
+fn hold(engine: &Engine) {
+    *engine.hold.lock().expect("hold lock poisoned") = Some(Vec::new());
+}
+
+fn take_held(engine: &Engine) -> Vec<Held> {
+    engine.hold.lock().expect("hold lock poisoned").take().unwrap_or_default()
+}
+
+/// Drop anything a turn held but never got to check, as when it failed, keeping it in `hooks.jsonl`.
+fn discard_held(engine: &Engine) {
+    let held = take_held(engine);
+    if !held.is_empty() {
+        crate::hooks::record(engine, json!({"hook": "check", "verdict": "unchecked", "draft": crate::hooks::draft(&held), "steps": held.len()}));
+    }
+}
+
+/// Log what a checked try held, its reply replaced by `with` when given.
+fn release(engine: &Engine, tx: &UnboundedSender<TurnEvent>, held: Vec<Held>, with: Option<String>) -> Result<()> {
+    let last = held.last().map(|h| h.run.clone()).unwrap_or_default();
+    let mut agent = false;
+    for h in held {
+        if with.is_some() && h.kind == Kind::Agent {
+            agent = true;
+            continue;
+        }
+        log(engine, tx, h.kind, &h.text, &h.run)?;
+    }
+    if let Some(text) = with.filter(|_| agent) {
+        log(engine, tx, Kind::Agent, &text, &last)?;
+    }
+    Ok(())
+}
+
+fn log_users(engine: &Engine, tx: &UnboundedSender<TurnEvent>, texts: &[String]) -> Result<Vec<u64>> {
+    let mut ids = Vec::new();
+    for t in texts {
+        let logged = engine.append(Kind::User, t, None)?;
+        emit(tx, TurnEvent::Accepted(logged[0].i));
+        ids.push(logged[0].i);
+    }
+    Ok(ids)
+}
+
 /// Messages that arrived together, as the model sees them: one alone as it is, several in order.
 fn batch_text(texts: &[String]) -> String {
     if let [one] = texts {
@@ -432,8 +505,26 @@ fn batch_text(texts: &[String]) -> String {
 
 /// One turn for a batch of messages: one, or all those queued while the turn before ran. The
 /// state's date is the last message's.
-async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: &UnboundedSender<TurnEvent>) -> Result<()> {
+async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: &UnboundedSender<TurnEvent>) -> Result<Ended> {
     let texts: Vec<String> = batch.iter().map(|(t, _)| t.clone()).collect();
+    if let Some(gate) = &engine.cfg.hooks.gate {
+        // A skipped message is logged all the same, so later turns know it was said. One the model
+        // is called for is logged below, after its prompt is built.
+        let first = engine.mem().log.len();
+        match crate::hooks::gate(engine, gate, batch).await {
+            Ok((true, reason)) => crate::hooks::record(engine, json!({"hook": "gate", "messages": (first..first + texts.len() as u64).collect::<Vec<_>>(), "call": true, "reason": reason})),
+            Ok((false, reason)) => {
+                let ids = log_users(engine, tx, &texts)?;
+                crate::hooks::record(engine, json!({"hook": "gate", "messages": ids, "call": false, "reason": reason}));
+                return Ok(Ended::Done);
+            }
+            Err(e) => {
+                let ids = log_users(engine, tx, &texts)?;
+                crate::hooks::record(engine, json!({"hook": "gate", "messages": ids, "error": e.to_string()}));
+                return Ok(Ended::HookFailed(e.to_string()));
+            }
+        }
+    }
     let text = batch_text(&texts);
     let date = batch.last().and_then(|(_, d)| d.as_deref());
     let t = &engine.cfg.turn;
@@ -475,18 +566,19 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
         (prompt, m.log.len())
     };
     // Each message is logged on its own, so later turns show them as they came.
-    let mut ids = Vec::new();
-    for t in &texts {
-        let logged = engine.append(Kind::User, t, None)?;
-        emit(tx, TurnEvent::Accepted(logged[0].i));
-        ids.push(logged[0].i);
-    }
+    let ids = log_users(engine, tx, &texts)?;
     let aop = turn_aop(engine);
     let cleanup = engine.cfg.turn.profile == "sealed";
     let mut runs: Vec<String> = Vec::new();
     let parts = engine.cfg.turn.prompt_parts && prompt.has_mark();
-    let file = write_prompt(engine, &if parts { prompt.parts_json() } else { prompt.text() })?;
-    let (mut result, mut skip) = live(engine, tx, &prompt.text(), aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
+    let check = engine.cfg.hooks.check.clone();
+    if check.is_some() {
+        hold(engine);
+    }
+    // What the run was sent, for another try after a rejected draft.
+    let mut sent = (if parts { prompt.parts_json() } else { prompt.text() }, prompt.text());
+    let file = write_prompt(engine, &sent.0)?;
+    let (mut result, mut skip) = start(engine, tx, &prompt.text(), aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
     let _ = std::fs::remove_file(&file);
     let refused = |r: &Result<AopResult>| matches!(r, Ok(r) if !r.succeeded && r.refusal.is_some());
     let mut cleared = false; // the refusal was got round by censoring
@@ -508,8 +600,9 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
             crate::censor::censor(&mut engine.mem(), &set)?;
             let shown = batch_text(&ids.iter().zip(&texts).map(|(id, t)| if set.contains(id) { crate::censor::notice(*id) } else { t.clone() }).collect::<Vec<_>>());
             let retry = crate::raw::prompt_to(&mut engine.mem(), &lim, &tail_of(&shown), i)?;
-            let file = write_prompt(engine, &if parts { retry.parts_json() } else { retry.text() })?;
-            (result, skip) = live(engine, tx, &retry.text(), aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
+            sent = (if parts { retry.parts_json() } else { retry.text() }, retry.text());
+            let file = write_prompt(engine, &sent.0)?;
+            (result, skip) = start(engine, tx, &retry.text(), aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
             let _ = std::fs::remove_file(&file);
             cleared = !refused(&result);
             eprintln!("endchat: a turn was refused by the model's safeguards; without messages {set:?} it was {}", if cleared { "not, so they stay censored" } else { "too" });
@@ -519,60 +612,111 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
             crate::censor::release(&mut engine.mem(), &set)?;
         }
     }
-    let mut outcome = Ok(());
-    for round in 0..=engine.cfg.turn.max_rounds {
-        let r = match result {
-            Ok(r) => r,
-            Err(e) => {
-                outcome = Err(e);
+    let mut attempt = 1;
+    let ended = loop {
+        let mut outcome = Ok(());
+        for round in 0..=engine.cfg.turn.max_rounds {
+            let r = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            };
+            runs.push(r.run_id.clone());
+            engine.record_calls("turn", &[Call { run_id: r.run_id.clone(), model: r.model.clone(), usage: r.usage, ok: r.succeeded }]);
+            let calls = match log_run(engine, tx, &aop, &r, skip) {
+                Ok(c) => c,
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            };
+            if !r.succeeded {
+                outcome = msg(if r.refusal.is_some() && !cleared && t.raw {
+                    format!("{}; the turn was refused without its new message and without what came since the last turn that went through, so the trigger is earlier in the history: find it and run `endchat censor`", r.failure())
+                } else {
+                    r.failure()
+                });
                 break;
             }
-        };
-        runs.push(r.run_id.clone());
-        engine.record_calls("turn", &[Call { run_id: r.run_id.clone(), model: r.model.clone(), usage: r.usage, ok: r.succeeded }]);
-        let calls = match log_run(engine, tx, &aop, &r, skip) {
-            Ok(c) => c,
-            Err(e) => {
-                outcome = Err(e);
+            let broken = calls.is_empty() && has_broken_call(r.reply(), &cmds(engine));
+            if calls.is_empty() && !broken {
                 break;
             }
+            if round == engine.cfg.turn.max_rounds {
+                outcome = msg(format!("the turn made tool calls for {round} rounds and was stopped"));
+                break;
+            }
+            let mut next = String::new();
+            if broken {
+                next += BROKEN_CALL;
+            }
+            for c in &calls {
+                log(engine, tx, Kind::Tool, &c.log_text(), &r.run_id)?;
+                let out = answer(engine, c);
+                log(engine, tx, Kind::Echo, &out, &r.run_id)?;
+                next += &format!("<result call=\"{}\">\n{}\n</result>\n", c.label(), crate::log::clip(&out));
+            }
+            // With hooks, a message sent meanwhile waits for the next turn, so the gate sees it.
+            let queued: Vec<(String, Option<String>)> = if engine.cfg.hooks.any() { Vec::new() } else { engine.inbox.lock().expect("inbox lock poisoned").drain(..).collect() };
+            for (q, _) in queued {
+                // Logged with the run it reached, so it does not count as the start of a turn.
+                engine.append(Kind::User, &q, Some(&r.run_id))?;
+                next += &format!("The user sent this while you worked:\n{q}\n");
+            }
+            let file = write_prompt(engine, &next)?;
+            (result, skip) = start(engine, tx, &next, aop.resume(&r.run_id, &file, engine.cfg.turn.timeout)).await;
+            let _ = std::fs::remove_file(&file);
+        }
+        let Some(program) = &check else { break outcome.map(|()| Ended::Done) };
+        if outcome.is_err() {
+            break outcome.map(|()| Ended::Done);
+        }
+        let held = take_held(engine);
+        let draft = crate::hooks::draft(&held);
+        if draft.trim().is_empty() {
+            // Nothing for the chat to see, so nothing to check.
+            release(engine, tx, held, None)?;
+            break Ok(Ended::Done);
+        }
+        let entry = |verdict: &str, more: serde_json::Value| {
+            let mut e = json!({"hook": "check", "messages": ids, "try": attempt, "draft": draft, "verdict": verdict});
+            if let (Some(e), Some(more)) = (e.as_object_mut(), more.as_object()) {
+                e.extend(more.clone());
+            }
+            crate::hooks::record(engine, e);
         };
-        if !r.succeeded {
-            outcome = msg(if r.refusal.is_some() && !cleared && t.raw {
-                format!("{}; the turn was refused without its new message and without what came since the last turn that went through, so the trigger is earlier in the history: find it and run `endchat censor`", r.failure())
-            } else {
-                r.failure()
-            });
-            break;
+        match crate::hooks::check(engine, program, &draft, attempt, batch).await {
+            Ok(Verdict::Accept) => {
+                entry("accept", json!({}));
+                release(engine, tx, held, None)?;
+                break Ok(Ended::Done);
+            }
+            Ok(Verdict::Replace(text)) => {
+                entry("replace", json!({"text": text}));
+                release(engine, tx, held, Some(text))?;
+                break Ok(Ended::Done);
+            }
+            Ok(Verdict::Reject(reason)) => {
+                entry("reject", json!({"reason": reason}));
+                if attempt >= engine.cfg.hooks.tries {
+                    eprintln!("endchat: the check rejected all {attempt} drafts; the turn stays silent");
+                    break Ok(Ended::Done);
+                }
+            }
+            Err(e) => {
+                entry("error", json!({"error": e.to_string()}));
+                break Ok(Ended::HookFailed(e.to_string()));
+            }
         }
-        let broken = calls.is_empty() && has_broken_call(r.reply(), &cmds(engine));
-        if calls.is_empty() && !broken {
-            break;
-        }
-        if round == engine.cfg.turn.max_rounds {
-            outcome = msg(format!("the turn made tool calls for {round} rounds and was stopped"));
-            break;
-        }
-        let mut next = String::new();
-        if broken {
-            next += BROKEN_CALL;
-        }
-        for c in &calls {
-            log(engine, tx, Kind::Tool, &c.log_text(), &r.run_id)?;
-            let out = answer(engine, c);
-            log(engine, tx, Kind::Echo, &out, &r.run_id)?;
-            next += &format!("<result call=\"{}\">\n{}\n</result>\n", c.label(), crate::log::clip(&out));
-        }
-        let queued: Vec<(String, Option<String>)> = engine.inbox.lock().expect("inbox lock poisoned").drain(..).collect();
-        for (q, _) in queued {
-            // Logged with the run it reached, so it does not count as the start of a turn.
-            engine.append(Kind::User, &q, Some(&r.run_id))?;
-            next += &format!("The user sent this while you worked:\n{q}\n");
-        }
-        let file = write_prompt(engine, &next)?;
-        (result, skip) = live(engine, tx, &next, aop.resume(&r.run_id, &file, engine.cfg.turn.timeout)).await;
+        // Another try from the same prompt, in a new run that has not seen the rejected draft.
+        attempt += 1;
+        hold(engine);
+        let file = write_prompt(engine, &sent.0)?;
+        (result, skip) = start(engine, tx, &sent.1, aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
         let _ = std::fs::remove_file(&file);
-    }
+    };
     if cleanup {
         for id in &runs {
             aop.cleanup(id).await;
@@ -586,7 +730,7 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
             }
         }
     }
-    outcome
+    ended
 }
 
 /// The messages before `i` that no successful turn has seen: those after the user message that
@@ -907,6 +1051,153 @@ mod tests {
         assert_eq!(claude_settings(&t).unwrap(), r#"{"enabledPlugins":{"cc-plugin-easel@builtin":false}}"#);
         t.claude_settings = Some(json!({"includeGitInstructions": false, "enabledPlugins": {"cc-plugin-easel@builtin": true}}));
         assert_eq!(claude_settings(&t).unwrap(), r#"{"enabledPlugins":{"cc-plugin-easel@builtin":true},"includeGitInstructions":false}"#);
+    }
+
+    /// A hook program: Python that reads the hook's input as `x` and prints what `body` returns.
+    fn hook(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/usr/bin/env python3\nimport json, sys\nx = json.load(sys.stdin)\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn hooked(fake: &FakeAop, dir: &std::path::Path, gate: Option<&str>, check: Option<&str>) -> Arc<Engine> {
+        let mut cfg = Config::default();
+        cfg.aop_bin = fake.aop().bin;
+        cfg.turn.raw = true;
+        let hooks = tempfile::tempdir().unwrap().keep();
+        cfg.hooks.gate = gate.map(|b| hook(&hooks, "gate", b));
+        cfg.hooks.check = check.map(|b| hook(&hooks, "check", b));
+        Engine::open(dir, cfg).unwrap()
+    }
+
+    async fn say_all(e: &Arc<Engine>, texts: &[&str]) {
+        for text in texts {
+            let (tx, rx) = unbounded_channel();
+            let _ = say(e.clone(), (*text).into(), None, tx).await;
+            collect(rx).await;
+        }
+    }
+
+    fn turn_ends(d: &std::path::Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(d.join("turns.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    fn hook_log(d: &std::path::Path) -> String {
+        std::fs::read_to_string(d.join("hooks.jsonl")).unwrap_or_default()
+    }
+
+    const CHECK_BAD: &str = r#"print(json.dumps({"verdict": "reject", "reason": "sounds wrong"} if "BAD" in x["draft"] else {"verdict": "accept"}))"#;
+
+    #[tokio::test]
+    async fn a_rejected_draft_is_tried_again_and_never_reaches_the_log_or_a_later_prompt() {
+        let fake = FakeAop::new(json!({"turn_replies": ["BAD first draft", "A good reply.", "Next reply."]}));
+        let d = tempfile::tempdir().unwrap();
+        let e = hooked(&fake, d.path(), None, Some(CHECK_BAD));
+        let (tx, rx) = unbounded_channel();
+        say(e.clone(), "hello".into(), None, tx).await.unwrap();
+        let events = collect(rx).await;
+        assert!(!format!("{events:?}").contains("BAD"), "{events:?}");
+        assert_eq!(texts(&e), ["hello", "A good reply."]);
+        say_all(&e, &["and then?"]).await;
+        assert_eq!(texts(&e), ["hello", "A good reply.", "and then?", "Next reply."]);
+        let runs: Vec<_> = fake.calls().into_iter().filter(|c| c["cmd"] == "run").collect();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0]["prompt"], runs[1]["prompt"], "the second try is sent what the first was");
+        assert!(!runs[2]["prompt"].as_str().unwrap().contains("BAD"));
+        let side = hook_log(d.path());
+        assert!(side.contains("BAD first draft") && side.contains("sounds wrong"), "{side}");
+        assert!(turn_ends(d.path()).iter().all(|t| t["ok"] == true));
+    }
+
+    #[tokio::test]
+    async fn every_draft_rejected_leaves_the_turn_silent_without_a_note() {
+        let fake = FakeAop::new(json!({"turn_replies": ["BAD one", "BAD two", "BAD three", "BAD four"]}));
+        let d = tempfile::tempdir().unwrap();
+        let e = hooked(&fake, d.path(), None, Some(CHECK_BAD));
+        say_all(&e, &["hello"]).await;
+        assert_eq!(texts(&e), ["hello"]);
+        assert_eq!(fake.calls().iter().filter(|c| c["cmd"] == "run").count(), 3, "hooks.tries is 3");
+        assert_eq!(turn_ends(d.path())[0]["ok"], true);
+        assert!(!e.activity().busy);
+    }
+
+    #[tokio::test]
+    async fn a_check_may_replace_the_reply() {
+        let fake = FakeAop::new(json!({"turn_replies": ["Draft."]}));
+        let d = tempfile::tempdir().unwrap();
+        let e = hooked(&fake, d.path(), None, Some(r#"print(json.dumps({"verdict": "replace", "text": "Better."}))"#));
+        say_all(&e, &["hello"]).await;
+        assert_eq!(texts(&e), ["hello", "Better."]);
+    }
+
+    #[tokio::test]
+    async fn a_broken_check_leaves_the_turn_silent_and_reports_the_error() {
+        for body in ["sys.exit(3)", "print('not json')", "print(json.dumps({'verdict': 'maybe'}))", "import time; time.sleep(5)"] {
+            let fake = FakeAop::new(json!({"turn_replies": ["Unchecked."]}));
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = Config::default();
+            cfg.aop_bin = fake.aop().bin;
+            cfg.turn.raw = true;
+            cfg.hooks.timeout = 1;
+            cfg.hooks.check = Some(hook(d.path(), "check", body));
+            let e = Engine::open(&d.path().join("p"), cfg).unwrap();
+            say_all(&e, &["hello"]).await;
+            assert_eq!(texts(&e), ["hello"], "{body}");
+            assert_eq!(turn_ends(&d.path().join("p"))[0]["ok"], false, "{body}");
+            assert!(e.status().last_error.unwrap().contains("turn silent: hook"), "{body}");
+            assert!(hook_log(&d.path().join("p")).contains("Unchecked."), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_says_no_logs_the_message_and_calls_no_model() {
+        let fake = FakeAop::new(json!({"turn_replies": ["Answered."]}));
+        let d = tempfile::tempdir().unwrap();
+        let gate = r#"print(json.dumps({"call": "?" in x["messages"][-1]["text"], "reason": str(len(x["history"]))}))"#;
+        let e = hooked(&fake, d.path(), Some(gate), None);
+        say_all(&e, &["just chatting", "you there?"]).await;
+        assert_eq!(texts(&e), ["just chatting", "you there?", "Answered."]);
+        let runs: Vec<_> = fake.calls().into_iter().filter(|c| c["cmd"] == "run").collect();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0]["prompt"].as_str().unwrap().contains("0|user: just chatting\n"), "the skipped message is history");
+        assert!(!runs[0]["prompt"].as_str().unwrap().contains("1|user: you there?"), "the new message is not also in the history");
+        let ends = turn_ends(d.path());
+        assert_eq!((ends[0]["end"].as_u64(), ends[0]["ok"].as_bool()), (Some(1), Some(true)));
+        let side = hook_log(d.path());
+        assert!(side.contains(r#""call":false"#) && side.contains(r#""reason":"1""#), "the gate saw the earlier message: {side}");
+    }
+
+    #[tokio::test]
+    async fn a_broken_gate_logs_the_message_and_stays_silent() {
+        let fake = FakeAop::new(json!({"turn_replies": ["Answered."]}));
+        let d = tempfile::tempdir().unwrap();
+        let e = hooked(&fake, d.path(), Some("raise SystemExit(1)"), None);
+        say_all(&e, &["hello"]).await;
+        assert_eq!(texts(&e), ["hello"]);
+        assert!(fake.calls().iter().all(|c| c["cmd"] != "run"));
+        assert_eq!(turn_ends(d.path())[0]["ok"], false);
+        assert!(e.status().last_error.unwrap().contains("turn silent"));
+    }
+
+    #[tokio::test]
+    async fn with_hooks_a_message_sent_during_a_turn_waits_for_the_gate() {
+        let fake = FakeAop::new(json!({"turn_replies": ["Checking.\nzoom(0, 1)", "Done.", "Second."], "live_seconds": 0.3}));
+        let d = tempfile::tempdir().unwrap();
+        let e = hooked(&fake, d.path(), Some(r#"print(json.dumps({"call": True}))"#), None);
+        let (tx, rx) = unbounded_channel();
+        let first = tokio::spawn(say(e.clone(), "hello".into(), None, tx));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (tx2, rx2) = unbounded_channel();
+        say(e.clone(), "meanwhile".into(), None, tx2).await.unwrap();
+        collect(rx2).await;
+        first.await.unwrap().unwrap();
+        collect(rx).await;
+        let resumes: Vec<_> = fake.calls().into_iter().filter(|c| c["cmd"] == "resume").collect();
+        assert!(resumes.iter().all(|c| !c["prompt"].as_str().unwrap().contains("meanwhile")));
+        let side = hook_log(d.path());
+        assert_eq!(side.lines().count(), 2, "both messages went through the gate: {side}");
     }
 
     #[tokio::test]

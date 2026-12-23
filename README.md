@@ -81,6 +81,13 @@ compaction_high = 32000
 compaction_low = 16000
 raw_high = 640000    # with raw: bytes of history that start a cut to summary lines
 raw_low = 160000     # what the cut leaves word for word
+
+[hooks]              # see Hooks below; neither is set by default
+# gate = "/path/to/gate"     # before a turn: whether the model is called at all
+# check = "/path/to/check"   # after a run: accept, reject or replace the reply before it is logged
+tries = 3            # runs a turn may make for rejected replies, counting the first
+timeout = 30         # seconds each hook call may take
+history = 40         # recent messages given to each hook call
 ```
 
 `instructions.md` in the profile directory is appended to the system prompt: who you are and how you want work done.
@@ -98,6 +105,18 @@ With `watch_units = true`, a tool result containing `Running as unit: NAME`, whi
 A native turn is a new Claude Code session, which rebuilds everything ahead of endchat's history: system prompt, tools, and the context it puts first in the message (CLAUDE.md, the memory index, git status). When any of that differs from the previous turn, the turn writes its whole history to the prompt cache again; `contrib/turn_cache.py` shows which turns did and why. `turn.claude_settings` gives every turn the same Claude Code settings through `aop --claude-settings`, which can hold such parts still. Native Claude turns always get `cc-plugin-easel@builtin` turned off, merged into those settings unless they name it: Claude Code builds that plugin in and a remote flag switches it on per session, so its line in the system prompt otherwise comes and goes between turns.
 
 `endchat effort PROFILE LEVEL` sets the effort of the profile's turns from the next turn on, overriding `turn.effort` until changed; `--next` sets the next turn only, `--reset` returns to `turn.effort`, and with no level it prints the current setting. The setting is kept in `effort.json`. A turn at a different effort than the one before it misses the prompt cache, so each change costs one uncached prompt. Letting the model change its own effort (`turn.effort_control`) is unfinished and refused at load: it needs a rule for when a change is worth that cost.
+
+### Hooks
+
+`[hooks]` names two optional programs that decide what a turn does, such as for a chat character that should answer only some of the messages in a group and never say certain things. Each is run as `PROGRAM PROFILE_DIR` with one JSON object on standard input, and must print one JSON object on standard output and exit 0. In both, `messages` is the batch that starts the turn, as `[{"text", "date"}]`, and `history` is the last `hooks.history` messages of the log as `[{"i", "kind", "text", "date"}]`.
+
+The gate runs before a turn and gets `{"hook": "gate", "messages", "history"}`, where the history ends before the batch. It prints `{"call": true}` to go on or `{"call": false}` to skip the turn, with an optional `"reason"`. A skipped batch is logged as user messages, so later turns know it was said, and its turn ends in `turns.jsonl` as a success with no model call and no reply.
+
+The check runs after a turn's run, before anything the run did is logged or shown. It gets `{"hook": "check", "draft", "try", "tries", "messages", "history"}`, where the draft is the reply's text and the history ends with the batch. It prints `{"verdict": "accept"}`, `{"verdict": "replace", "text": "..."}` to log that text as the reply instead, or `{"verdict": "reject", "reason": "..."}`. A rejected draft is followed by a new run sent the same prompt, up to `hooks.tries` runs, and when every draft is rejected the turn ends with no reply. A run with no reply text is logged without a check. While a check is set, a turn's steps are logged when its reply is accepted, instead of as they happen.
+
+A hook that cannot run, exits with an error, takes longer than `hooks.timeout` or prints anything else leaves the turn silent: no reply and no note in the history, the error in the server log and as `last_error` in `endchat status`, and the turn marked failed in `turns.jsonl`. A run that fails on its own still leaves its note, as without hooks. With either hook set, a message sent during a turn waits for the next turn, so it goes through the gate.
+
+Every decision, every rejected or replaced draft with its reason, and every draft held when a run failed goes to `hooks.jsonl`. No prompt includes that file, so the model never sees a draft it was not allowed to send.
 
 ## Context management compared with Claude Code
 
@@ -138,6 +157,7 @@ units.txt               with watch_units: units still being watched
 state.json              busy or idle, since when, effort, last step and queued messages
 censored.json           the original text of each censored message
 effort.json             the effort set by `endchat effort`
+hooks.jsonl             with hooks: each gate and check decision, and every draft the check kept out
 ledger.jsonl            every AOP call with its usage, for the cache-read ratios
 turns.jsonl             one line per finished turn: the log length at its end and whether it succeeded
 system-prompt.txt       the system prompt in use

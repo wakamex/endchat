@@ -7,6 +7,7 @@ mod effort;
 mod engine;
 mod error;
 mod events;
+mod hooks;
 #[cfg(test)]
 mod live;
 mod log;

@@ -126,6 +126,8 @@ pub struct Engine {
     pub inbox: Mutex<VecDeque<(String, Option<String>)>>,
     pub turn_running: AtomicBool,
     activity: Mutex<Activity>,
+    /// While a checked turn runs, what it would log, held until the check accepts it.
+    pub hold: Mutex<Option<Vec<crate::hooks::Held>>>,
 }
 
 impl Engine {
@@ -161,6 +163,7 @@ impl Engine {
             inbox: Mutex::new(VecDeque::new()),
             turn_running: AtomicBool::new(false),
             activity: Mutex::new(Activity::default()),
+            hold: Mutex::new(None),
         }))
         .inspect(|e| e.set_activity(|a| *a = Activity::default()))
     }

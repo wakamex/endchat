@@ -151,6 +151,33 @@ impl Default for Limits {
     }
 }
 
+/// Programs that decide, before a turn, whether the model is called, and, after a run, whether
+/// its reply is kept. See `src/hooks.rs`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Hooks {
+    pub gate: Option<PathBuf>,
+    pub check: Option<PathBuf>,
+    /// Runs a turn may make for drafts the check rejects, counting the first.
+    pub tries: usize,
+    /// Seconds each hook call may take.
+    pub timeout: u64,
+    /// Messages of recent history each hook call is given.
+    pub history: usize,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self { gate: None, check: None, tries: 3, timeout: 30, history: 40 }
+    }
+}
+
+impl Hooks {
+    pub fn any(&self) -> bool {
+        self.gate.is_some() || self.check.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -160,11 +187,12 @@ pub struct Config {
     pub compactor: Compactor,
     pub turn: Turn,
     pub limits: Limits,
+    pub hooks: Hooks,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { aop_bin: "aop".into(), system_prompt: None, compactor: Compactor::default(), turn: Turn::default(), limits: Limits::default() }
+        Self { aop_bin: "aop".into(), system_prompt: None, compactor: Compactor::default(), turn: Turn::default(), limits: Limits::default(), hooks: Hooks::default() }
     }
 }
 
@@ -188,6 +216,12 @@ impl Config {
             // Unfinished: a turn at a different effort than the one before it misses the prompt
             // cache, so letting the model change it every turn needs a policy for when it pays.
             return msg("turn.effort_control is unfinished and turned off: changing effort between turns invalidates the prompt cache");
+        }
+        if cfg.hooks.tries == 0 || cfg.hooks.timeout == 0 {
+            return msg("hooks.tries and hooks.timeout must be positive");
+        }
+        if cfg.hooks.tries == 0 || cfg.hooks.timeout == 0 {
+            return msg("hooks.tries and hooks.timeout must be positive");
         }
         if !cfg.compactor.tree && !cfg.turn.raw {
             return msg("compactor.tree = false needs turn.raw = true");
