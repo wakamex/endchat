@@ -136,12 +136,10 @@ def main():
         opts, pos = parse(argv)
         parts = json.load(open(opts["--prompt-parts"])) if "--prompt-parts" in opts else []
         images = [p["image"] for p in parts if "image" in p]
-        # AOP does not yet take image parts, so a run that sends them is checked here alone.
-        if not images:
-            validate_with_real_aop(argv)
+        validate_with_real_aop(argv)
         for image in images:
-            if set(image) != {"media_type", "data"} or not image["data"]:
-                die("fake aop: an image part needs media_type and data")
+            if not isinstance(image, str) or not os.path.isabs(image) or not os.path.isfile(image):
+                die(f"fake aop: an image part names an absolute path to a file: {image!r}")
         if "--prompt-file" not in opts and "--prompt-parts" not in opts:
             die("fake aop: --prompt-file or --prompt-parts is required")
         marks = 0
@@ -159,7 +157,7 @@ def main():
         run_id = f"fake-{n}"
         chains[run_id] = 1
         save("chains.json", chains)
-        log({"cmd": "run", "run_id": run_id, "args": argv, "prompt": prompt, "system": system, "marks": marks, "images": [i["media_type"] for i in images], "image_after": [parts[k - 1].get("text", "") for k, p in enumerate(parts) if "image" in p], "uncached": os.environ.get("DISABLE_PROMPT_CACHING") == "1"})
+        log({"cmd": "run", "run_id": run_id, "args": argv, "prompt": prompt, "system": system, "marks": marks, "images": images, "image_bytes": [open(i, "rb").read().hex() for i in images], "image_after": [parts[k - 1].get("text", "") for k, p in enumerate(parts) if "image" in p], "uncached": os.environ.get("DISABLE_PROMPT_CACHING") == "1"})
         if scenario.get("fail_first", 0) >= counter("chain_starts"):
             finish(run_id, "", prompt, scenario, ok=False)
         if scenario.get("compact") == "fail":

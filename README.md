@@ -127,9 +127,9 @@ Every decision, every rejected or replaced draft with its reason, and every draf
 
 With `images.dirs` set, a raw profile shows the model the pictures attached to its messages, with no tool. [Panetone](https://github.com/wakamex/panetone) adds one line per attachment to a message, `[attached TYPE: PATH]`. The model never sees such a path: in the history, the new message and zoom results, a picture's line reads `[picture ID.K]`, the Kth picture of message ID, and any other attachment reads `[attached TYPE]`. The log keeps the line as it came.
 
-Each turn's prompt ends with a `<pictures>` section after the new message: the pictures of the turn's messages and the last `images.recent` pictures before them in the history, each named and followed by the image, sent through `aop --prompt-parts`. Older pictures are only mentioned by name. The section follows the cached history, so a picture leaving it never changes the cached prefix.
+Each turn's prompt ends with a `<pictures>` section after the new message: the pictures of the turn's messages and the last `images.recent` pictures before them in the history, each named and followed by the image, sent as `{"image": PATH}` parts through `aop --prompt-parts`. PATH is a private copy in the profile's `.tmp` directory of the bytes endchat checked, so AOP sends exactly those bytes, and the copies are removed when the turn's runs are done. Older pictures are only mentioned by name. The section follows the cached history, so a picture leaving it never changes the cached prefix.
 
-A picture is loaded only from a file inside one of `images.dirs` once symlinks are resolved, since anyone in a chat can type a line that looks like an attachment, and only when it is a PNG, JPEG, GIF or WebP file no larger than `images.max_bytes`, judged by its first bytes. A picture that cannot be loaded is a one-line remark in its place, such as `[picture 7.1] cannot be shown: it is not an attachment this chat received.`, and the turn goes on. With `compactor.tree = true` the compactor also summarizes each message with its path in it, and zoom shows those summaries with attachment lines removed but cannot catch a path a summary rewords, so a picture profile is best run with `compactor.tree = false`.
+A picture is loaded only from a file inside one of `images.dirs` once symlinks are resolved, since anyone in a chat can type a line that looks like an attachment, and only when it is a PNG, JPEG, GIF or WebP file no larger than `images.max_bytes`, judged by its first bytes, with no side over the 8,000 pixels Claude accepts (2,000 when a prompt holds more than 20 pictures). A picture that cannot be loaded is a one-line remark in its place, such as `[picture 7.1] cannot be shown: it is not an attachment this chat received.`, and the turn goes on. With `compactor.tree = true` the compactor also summarizes each message with its path in it, and zoom shows those summaries with attachment lines removed but cannot catch a path a summary rewords, so a picture profile is best run with `compactor.tree = false`.
 
 ## Context management compared with Claude Code
 
@@ -181,7 +181,7 @@ system-prompt.txt       the system prompt in use
 
 - Turns call `zoom` and `date` as text lines because AOP cannot yet relay a tool server into a run. See decision 1.
 - Only the Claude harness is supported for turns.
-- Pictures need an AOP whose `--prompt-parts` takes image parts, written as `{"image": {"media_type": "image/png", "data": "BASE64"}}` between text parts.
+- Claude Code tells the model a path inside its sandbox for each picture it receives, such as `/tmp/claude-1000/-workspace/ID/images/1.png`, and the model can repeat it. The attachment's own path never reaches the model.
 - The default turn profile is `sealed`: the model can read the chat's memory but touches no files.
 - `prompts/system.md` follows the UniiChat prompt and is under the Apache License 2.0. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

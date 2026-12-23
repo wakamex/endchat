@@ -606,15 +606,28 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
     let cleanup = engine.cfg.turn.profile == "sealed";
     let mut runs: Vec<String> = Vec::new();
     let parts = engine.cfg.turn.prompt_parts && prompt.has_mark();
-    let payload = |p: &crate::memory::Prompt, pics: &[crate::images::Pic]| if !parts { p.text() } else if images.on() { crate::images::parts_json(images, p, pics) } else { p.parts_json() };
+    // What a run is sent and the text AOP records for it. Pictures are private copies, kept until
+    // the turn's runs are done, since a retry sends them again.
+    let mut copies: Vec<PathBuf> = Vec::new();
+    let mut payload = |p: &crate::memory::Prompt, pics: &[crate::images::Pic]| {
+        if !parts {
+            (p.text(), p.text())
+        } else if images.on() {
+            let built = crate::images::build(images, &engine.scratch, p, pics);
+            copies.extend(built.files);
+            (built.json, built.text)
+        } else {
+            (p.parts_json(), p.text())
+        }
+    };
     let check = engine.cfg.hooks.check.clone();
     if check.is_some() {
         hold(engine);
     }
     // What the run was sent, for another try after a rejected draft.
-    let mut sent = (payload(&prompt, &pics), prompt.text());
+    let mut sent = payload(&prompt, &pics);
     let file = write_prompt(engine, &sent.0)?;
-    let (mut result, mut skip) = start(engine, tx, &prompt.text(), aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
+    let (mut result, mut skip) = start(engine, tx, &sent.1, aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
     let _ = std::fs::remove_file(&file);
     let refused = |r: &Result<AopResult>| matches!(r, Ok(r) if !r.succeeded && r.refusal.is_some());
     let mut cleared = false; // the refusal was got round by censoring
@@ -643,9 +656,9 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
                 kept
             };
             let retry = crate::raw::prompt_to(&mut engine.mem(), &lim, &tail_of(&batch_text(&shown)), i)?;
-            sent = (payload(&retry, &pics), retry.text());
+            sent = payload(&retry, &pics);
             let file = write_prompt(engine, &sent.0)?;
-            (result, skip) = start(engine, tx, &retry.text(), aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
+            (result, skip) = start(engine, tx, &sent.1, aop.run(&run_args(engine, file.clone(), parts, index, &effort))).await;
             let _ = std::fs::remove_file(&file);
             cleared = !refused(&result);
             eprintln!("endchat: a turn was refused by the model's safeguards; without messages {set:?} it was {}", if cleared { "not, so they stay censored" } else { "too" });
@@ -765,6 +778,9 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
         for id in &runs {
             aop.cleanup(id).await;
         }
+    }
+    for f in &copies {
+        let _ = std::fs::remove_file(f);
     }
     if t.native && t.stub_sessions {
         if let Some(store) = session_store() {
@@ -1253,7 +1269,7 @@ mod tests {
         Engine::open(dir, cfg).unwrap()
     }
 
-    const PNG: [u8; 10] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0];
+    use crate::images::tests::PNG;
 
     #[tokio::test]
     async fn attached_pictures_reach_the_model_as_images_without_their_paths() {
@@ -1273,10 +1289,14 @@ mod tests {
             assert!(!p.contains(&inbox.path().display().to_string()) && !p.contains(&secret), "a path reached the model: {p}");
         }
         assert!(runs[0]["prompt"].as_str().unwrap().ends_with("look\n[picture 0.1]\n<pictures>\nThe pictures attached to the newest messages and the last few before them, each after its name. Older pictures are only mentioned by name.\n[picture 0.1]\n\n</pictures>"));
-        assert_eq!((runs[0]["images"].clone(), runs[0]["image_after"].clone()), (json!(["image/png"]), json!(["[picture 0.1]\n"])));
+        let png: String = PNG.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!((runs[0]["image_bytes"].clone(), runs[0]["image_after"].clone()), (json!([png]), json!(["[picture 0.1]\n"])));
+        let copy = runs[0]["images"][0].as_str().unwrap();
+        assert!(copy.starts_with(&e.scratch.display().to_string()), "AOP reads a private copy: {copy}");
+        assert!(!std::path::Path::new(copy).exists(), "the copy is removed when the turn ends");
         let second = runs[1]["prompt"].as_str().unwrap();
         assert!(second.contains("0|user: look\n[picture 0.1]\n"), "{second}");
-        assert_eq!(runs[1]["images"], json!(["image/png"]), "the last picture stays visible a message later");
+        assert_eq!(runs[1]["image_bytes"], json!([png]), "the last picture stays visible a message later");
         assert_eq!(runs[2]["cmd"], "resume");
         assert!(runs[2]["prompt"].as_str().unwrap().contains("user: look\n[picture 0.1]"), "zoom shows the label: {}", runs[2]["prompt"]);
         let third = runs[3]["prompt"].as_str().unwrap();

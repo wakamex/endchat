@@ -8,7 +8,6 @@
 
 use crate::memory::Prompt;
 use crate::profile::Images;
-use base64::Engine as _;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -53,61 +52,104 @@ pub fn scrub(text: &str) -> String {
     }).collect::<Vec<_>>().join("\n")
 }
 
-fn media_type(bytes: &[u8]) -> Option<&'static str> {
+fn extension(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
-        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("image/png"),
-        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
-        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("png"),
+        [0xff, 0xd8, 0xff, ..] => Some("jpg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("webp"),
         _ => None,
     }
 }
 
-/// The picture's media type and bytes, or why it cannot be shown, in words the chat may see.
-fn load(cfg: &Images, path: &str) -> std::result::Result<(&'static str, Vec<u8>), &'static str> {
+/// The longest side, in pixels, Claude takes in a request with `images` pictures.
+fn edge_limit(images: usize) -> usize {
+    if images > 20 { 2000 } else { 8000 }
+}
+
+/// The picture's bytes and file extension, or why it cannot be shown, in words the chat may see.
+/// The checks run on the bytes read, which are the bytes sent.
+fn load(cfg: &Images, path: &str, edge: usize) -> std::result::Result<(Vec<u8>, &'static str), &'static str> {
     let dirs: Vec<PathBuf> = cfg.dirs.iter().filter_map(|d| d.canonicalize().ok()).collect();
     let real = Path::new(path).canonicalize().map_err(|_| "the file is missing")?;
     if !dirs.iter().any(|d| real.starts_with(d)) {
         return Err("it is not an attachment this chat received");
     }
-    let meta = std::fs::metadata(&real).map_err(|_| "the file cannot be read")?;
+    let file = std::fs::File::open(&real).map_err(|_| "the file cannot be read")?;
+    let meta = file.metadata().map_err(|_| "the file cannot be read")?;
     if !meta.is_file() {
         return Err("it is not a file");
     }
     if meta.len() > cfg.max_bytes {
         return Err("it is too large");
     }
-    let bytes = std::fs::read(&real).map_err(|_| "the file cannot be read")?;
-    let kind = media_type(&bytes).ok_or("it is not a PNG, JPEG, GIF or WebP picture")?;
-    Ok((kind, bytes))
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, cfg.max_bytes + 1), &mut bytes).map_err(|_| "the file cannot be read")?;
+    if bytes.len() as u64 > cfg.max_bytes {
+        return Err("it is too large");
+    }
+    let ext = extension(&bytes).ok_or("it is not a PNG, JPEG, GIF or WebP picture")?;
+    let size = imagesize::blob_size(&bytes).map_err(|_| "the picture is damaged")?;
+    if size.width.max(size.height) > edge {
+        return Err("it is too large");
+    }
+    Ok((bytes, ext))
 }
 
-/// The `aop --prompt-parts` list for `prompt`, followed, when there are any, by `pics` as image
-/// parts, each after a text part naming it. A picture that cannot be loaded is a short remark.
-pub fn parts_json(cfg: &Images, prompt: &Prompt, pics: &[Pic]) -> String {
+/// A prompt as `aop --prompt-parts` takes it, with its pictures.
+pub struct Built {
+    /// The parts list.
+    pub json: String,
+    /// The text parts joined, which AOP records as the run's prompt.
+    pub text: String,
+    /// The private copies the image parts name, to be removed once the turn's runs are done.
+    pub files: Vec<PathBuf>,
+}
+
+/// `prompt` followed, when there are any, by `pics`, each after a text part naming it. A picture
+/// that cannot be loaded is a short remark. Each one shown is a private copy, written to `scratch`,
+/// of the bytes that were checked, so the file AOP reads is the file endchat checked.
+pub fn build(cfg: &Images, scratch: &Path, prompt: &Prompt, pics: &[Pic]) -> Built {
     let mut parts = prompt.parts_values();
+    let mut text = prompt.text();
+    let mut files = Vec::new();
+    let mut say = |parts: &mut Vec<Value>, t: String| {
+        text.push_str(&t);
+        parts.push(json!({"text": t}));
+    };
     if !pics.is_empty() {
-        parts.push(json!({"text": "\n<pictures>\nThe pictures attached to the newest messages and the last few before them, each after its name. Older pictures are only mentioned by name.\n"}));
+        say(&mut parts, "\n<pictures>\nThe pictures attached to the newest messages and the last few before them, each after its name. Older pictures are only mentioned by name.\n".into());
         for p in pics {
-            match load(cfg, &p.path) {
-                Ok((kind, bytes)) => {
-                    parts.push(json!({"text": format!("[{}]\n", p.name)}));
-                    parts.push(json!({"image": {"media_type": kind, "data": base64::engine::general_purpose::STANDARD.encode(bytes)}}));
-                    parts.push(json!({"text": "\n"}));
+            let copied = load(cfg, &p.path, edge_limit(pics.len())).and_then(|(bytes, ext)| {
+                let copy = scratch.join(format!("picture-{}-{}.{ext}", std::process::id(), crate::util::now_iso().replace([':', '-'], "") + &format!("-{}", files.len())));
+                write_private(&copy, &bytes).map(|()| copy).map_err(|_| "it could not be prepared")
+            });
+            match copied {
+                Ok(copy) => {
+                    say(&mut parts, format!("[{}]\n", p.name));
+                    parts.push(json!({"image": copy.display().to_string()}));
+                    files.push(copy);
+                    say(&mut parts, "\n".into());
                 }
                 Err(why) => {
                     eprintln!("endchat: {} ({}) is not shown: {why}", p.name, p.path);
-                    parts.push(json!({"text": format!("[{}] cannot be shown: {why}.\n", p.name)}));
+                    say(&mut parts, format!("[{}] cannot be shown: {why}.\n", p.name));
                 }
             }
         }
-        parts.push(json!({"text": "</pictures>"}));
+        say(&mut parts, "</pictures>".into());
     }
-    Value::Array(parts).to_string()
+    Built { json: Value::Array(parts).to_string(), text, files }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(bytes)
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -120,33 +162,49 @@ mod tests {
         assert_eq!(scrub("a\n[attached image/png: /a/x.png]"), "a\n[picture]");
     }
 
+    /// A real 1x1 PNG.
+    pub const PNG: [u8; 67] = [
+        0x89, 0x50, 0x4e, 0x47, 0xd, 0xa, 0x1a, 0xa, 0x0, 0x0, 0x0, 0xd, 0x49, 0x48, 0x44, 0x52, 0x0, 0x0, 0x0, 0x1, 0x0, 0x0, 0x0, 0x1, 0x8, 0x0, 0x0, 0x0, 0x0, 0x3a, 0x7e, 0x9b, 0x55, 0x0, 0x0, 0x0, 0xa,
+        0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x0, 0x0, 0x0, 0x2, 0x0, 0x1, 0x48, 0xaf, 0xa4, 0x71, 0x0, 0x0, 0x0, 0x0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
     #[test]
-    fn only_pictures_inside_the_named_directories_are_loaded() {
+    fn only_pictures_inside_the_named_directories_are_loaded_and_aop_gets_a_private_copy() {
         let d = tempfile::tempdir().unwrap();
         let inbox = d.path().join("attachments");
+        let scratch = d.path().join("scratch");
         std::fs::create_dir(&inbox).unwrap();
-        let png = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0];
-        std::fs::write(inbox.join("ok.png"), png).unwrap();
-        std::fs::write(d.path().join("secret.png"), png).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::write(inbox.join("ok.png"), PNG).unwrap();
+        std::fs::write(d.path().join("secret.png"), PNG).unwrap();
         std::fs::write(inbox.join("notes.png"), "plain text").unwrap();
+        std::fs::write(inbox.join("cut.png"), &PNG[..20]).unwrap();
         std::os::unix::fs::symlink(d.path().join("secret.png"), inbox.join("link.png")).unwrap();
         let cfg = Images { dirs: vec![inbox.clone()], recent: 3, max_bytes: 100 };
         let at = |name: &str| inbox.join(name).display().to_string();
-        assert_eq!(load(&cfg, &at("ok.png")).unwrap().0, "image/png");
-        assert!(load(&cfg, &d.path().join("secret.png").display().to_string()).is_err());
-        assert!(load(&cfg, &at("link.png")).is_err(), "a symlink out of the directory is refused");
-        assert!(load(&cfg, &format!("{}/../secret.png", inbox.display())).is_err());
-        assert!(load(&cfg, &at("notes.png")).is_err());
-        assert!(load(&cfg, &at("missing.png")).is_err());
-        assert!(load(&Images { max_bytes: 5, ..cfg.clone() }, &at("ok.png")).is_err());
+        assert_eq!(load(&cfg, &at("ok.png"), 8000).unwrap(), (PNG.to_vec(), "png"));
+        assert!(load(&cfg, &d.path().join("secret.png").display().to_string(), 8000).is_err());
+        assert!(load(&cfg, &at("link.png"), 8000).is_err(), "a symlink out of the directory is refused");
+        assert!(load(&cfg, &format!("{}/../secret.png", inbox.display()), 8000).is_err());
+        assert!(load(&cfg, &at("notes.png"), 8000).is_err());
+        assert!(load(&cfg, &at("cut.png"), 8000).is_err());
+        assert!(load(&cfg, &at("missing.png"), 8000).is_err());
+        assert!(load(&cfg, &inbox.display().to_string(), 8000).is_err(), "a directory is not a picture");
+        assert!(load(&Images { max_bytes: 5, ..cfg.clone() }, &at("ok.png"), 8000).is_err());
         let prompt = Prompt(vec![("history".into(), true), ("tail".into(), false)]);
         let pics = [Pic { name: "picture 3.1".into(), path: at("ok.png") }, Pic { name: "picture 4.1".into(), path: at("link.png") }];
-        let json = parts_json(&cfg, &prompt, &pics);
-        assert!(!json.contains(&inbox.display().to_string()), "no path reaches the model: {json}");
-        let parts: Vec<Value> = serde_json::from_str(&json).unwrap();
+        let built = build(&cfg, &scratch, &prompt, &pics);
+        assert!(!built.json.contains(&inbox.display().to_string()), "no attachment path reaches AOP or the model: {}", built.json);
+        let parts: Vec<Value> = serde_json::from_str(&built.json).unwrap();
         assert_eq!(parts[..2], [json!({"text": "history", "cache": true}), json!({"text": "tail"})]);
-        assert_eq!(parts.iter().filter(|p| p.get("image").is_some()).count(), 1);
-        assert!(json.contains("[picture 4.1] cannot be shown: it is not an attachment this chat received."));
-        assert_eq!(parts_json(&cfg, &prompt, &[]), prompt.parts_json(), "without pictures the prompt is unchanged");
+        let images: Vec<&str> = parts.iter().filter_map(|p| p.get("image")?.as_str()).collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(built.files, [PathBuf::from(images[0])]);
+        assert!(images[0].starts_with(&scratch.display().to_string()));
+        assert_eq!(std::fs::read(images[0]).unwrap(), PNG, "the copy holds the checked bytes");
+        assert_eq!(built.text, parts.iter().filter_map(|p| p.get("text")?.as_str()).collect::<String>(), "the text is what AOP records as the prompt");
+        assert!(built.text.contains("[picture 4.1] cannot be shown: it is not an attachment this chat received."));
+        let none = build(&cfg, &scratch, &prompt, &[]);
+        assert_eq!((none.json, none.text), (prompt.parts_json(), prompt.text()), "without pictures the prompt is unchanged");
     }
 }
