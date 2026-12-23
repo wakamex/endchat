@@ -61,6 +61,8 @@ pub struct Turn {
     pub timeout: u64,
     /// Upper bound on tool rounds in one turn.
     pub max_rounds: usize,
+    /// Seconds a `[turn.commands]` program may run before it is stopped.
+    pub command_timeout: u64,
     /// Send the view as blocks with one cache mark (`aop --prompt-parts`).
     pub prompt_parts: bool,
     /// Answer `zoom` and `date` calls. Off leaves the model with `commands` only.
@@ -116,6 +118,7 @@ impl Default for Turn {
             no_web: true,
             timeout: 900,
             max_rounds: 40,
+            command_timeout: 300,
             prompt_parts: true,
             zoom: true,
             commands: BTreeMap::new(),

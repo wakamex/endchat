@@ -60,8 +60,8 @@ fn entry(m: &Message, call: Option<&Message>, lim: &Limits) -> String {
             None => format!("{}|echo: [stub: {chars} characters returned by an earlier call]\n", m.i),
         };
     }
-    if lim.pictures && m.kind == Kind::User {
-        return format!("{}|user: {}\n", m.i, crate::images::label(&m.text, m.i).0);
+    if lim.pictures && matches!(m.kind, Kind::User | Kind::Echo) {
+        return format!("{}|{}: {}\n", m.i, m.kind.as_str(), crate::images::label(&m.text, m.i).0);
     }
     format!("{}|{}: {}\n", m.i, m.kind.as_str(), m.text)
 }

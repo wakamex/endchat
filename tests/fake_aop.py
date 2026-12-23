@@ -169,17 +169,22 @@ def main():
         finish(run_id, reply_for(prompt, 1, run_id, scenario), prompt, scenario)
     elif cmd == "resume":
         opts, pos = parse([a for a in argv if a != "--json"] + ["--json"])
-        if len(pos) != 1 or "--prompt-file" not in opts:
-            die("fake aop: resume needs RUN_ID and --prompt-file")
+        if len(pos) != 1 or ("--prompt-file" in opts) == ("--prompt-parts" in opts):
+            die("fake aop: resume needs RUN_ID and one of --prompt-file or --prompt-parts")
         prev = pos[0]
         if prev not in chains:
             die(f"fake aop: unknown run {prev}")
-        prompt = open(opts["--prompt-file"]).read()
+        parts = json.load(open(opts["--prompt-parts"])) if "--prompt-parts" in opts else [{"text": open(opts["--prompt-file"]).read()}]
+        images = [p["image"] for p in parts if "image" in p]
+        for image in images:
+            if not isinstance(image, str) or not os.path.isabs(image) or not os.path.isfile(image):
+                die(f"fake aop: an image part names an absolute path to a file: {image!r}")
+        prompt = "".join(p.get("text", "") for p in parts)
         n = counter("runs")
         run_id = f"fake-{n}"
         chains[run_id] = chains[prev] + 1
         save("chains.json", chains)
-        log({"cmd": "resume", "run_id": run_id, "from": prev, "args": argv, "prompt": prompt})
+        log({"cmd": "resume", "run_id": run_id, "from": prev, "args": argv, "prompt": prompt, "images": images, "image_bytes": [open(i, "rb").read().hex() for i in images]})
         finish(run_id, reply_for(prompt, chains[run_id], run_id, scenario), prompt, scenario)
     elif cmd == "cleanup":
         log({"cmd": "cleanup", "run_id": argv[0]})

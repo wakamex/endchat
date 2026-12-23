@@ -133,7 +133,7 @@ impl Compactor {
                 };
                 self.aop.run(&args).await
             }
-            Some(id) => self.aop.resume(id, &file, self.settings.timeout).await,
+            Some(id) => self.aop.resume(id, &file, false, self.settings.timeout).await,
         };
         let _ = std::fs::remove_file(&file);
         r

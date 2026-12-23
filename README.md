@@ -60,6 +60,7 @@ tools = ""           # built-in harness tools for turns, comma separated
 no_web = true
 timeout = 900
 max_rounds = 40
+command_timeout = 300   # seconds a [turn.commands] program may run; it and everything it started are then killed
 zoom = true          # answer zoom and date calls; false leaves the model with its commands only
 view = true          # send the chat view with each message; false sends the message alone
 # tail_note = "..."  # replaces the note sent with every message
@@ -125,7 +126,7 @@ Every decision, every rejected or replaced draft with its reason, and every draf
 
 ### Pictures
 
-With `images.dirs` set, a raw profile shows the model the pictures attached to its messages, with no tool. [Panetone](https://github.com/wakamex/panetone) adds one line per attachment to a message, `[attached TYPE: PATH]`. The model never sees such a path: in the history, the new message and zoom results, a picture's line reads `[picture ID.K]`, the Kth picture of message ID, and any other attachment reads `[attached TYPE]`. The log keeps the line as it came.
+With `images.dirs` set, a raw profile shows the model the pictures attached to its messages, with no tool. [Panetone](https://github.com/wakamex/panetone) adds one line per attachment to a message, `[attached TYPE: PATH]`. The model never sees such a path: in the history, the new message and zoom results, a picture's line reads `[picture ID.K]`, the Kth picture of message ID, and any other attachment reads `[attached TYPE]`. A `[turn.commands]` program's result is read the same way: each picture line in it is named after the result's message, `[picture ID.K]`, and its pictures go with that result to the model. They are not counted among the `recent` pictures of later turns, which name them only. The log keeps each line as it came.
 
 Each turn's prompt ends with a `<pictures>` section after the new message: the pictures of the turn's messages and the last `images.recent` pictures before them in the history, each named and followed by the image, sent as `{"image": PATH}` parts through `aop --prompt-parts`. PATH is a private copy in the profile's `.tmp` directory of the bytes endchat checked, so AOP sends exactly those bytes, and the copies are removed when the turn's runs are done. Older pictures are only mentioned by name. The section follows the cached history, so a picture leaving it never changes the cached prefix.
 

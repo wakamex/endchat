@@ -413,9 +413,9 @@ fn find_run(runs: &std::path::Path, ending: &str, after: std::time::SystemTime) 
     })
 }
 
-fn answer(engine: &Engine, call: &ToolCall) -> String {
+async fn answer(engine: &Engine, call: &ToolCall) -> String {
     let r = match call {
-        ToolCall::Ext { name, arg } => return run_command(engine, name, arg),
+        ToolCall::Ext { name, arg } => return run_command(engine, name, arg).await,
         _ if !engine.cfg.turn.zoom => return "error: zoom and date are not available in this chat".to_owned(),
         ToolCall::Zoom { id, n, offset } if engine.cfg.images.on() => {
             // A single message is labelled as the history labels it; a summary line has no message.
@@ -427,12 +427,41 @@ fn answer(engine: &Engine, call: &ToolCall) -> String {
     r.unwrap_or_else(|e| format!("error: {e}"))
 }
 
-fn run_command(engine: &Engine, name: &str, arg: &str) -> String {
-    match std::process::Command::new(&engine.cfg.turn.commands[name]).arg(&engine.dir).arg(arg).output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        Ok(o) => format!("error: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
-        Err(e) => format!("error: {name} could not run: {e}"),
+/// A configured command's output. It runs without blocking the server, in a process group of its
+/// own, and the whole group is killed after `turn.command_timeout` seconds.
+async fn run_command(engine: &Engine, name: &str, arg: &str) -> String {
+    let limit = engine.cfg.turn.command_timeout;
+    let child = tokio::process::Command::new(&engine.cfg.turn.commands[name])
+        .arg(&engine.dir)
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn();
+    let child = match child {
+        Ok(c) => c,
+        Err(e) => return format!("error: {name} could not run: {e}"),
+    };
+    let group = child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32));
+    match tokio::time::timeout(Duration::from_secs(limit), child.wait_with_output()).await {
+        Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(Ok(o)) => format!("error: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        Ok(Err(e)) => format!("error: {name} failed: {e}"),
+        Err(_) => {
+            if let Some(g) = group {
+                let _ = rustix::process::kill_process_group(g, rustix::process::Signal::KILL);
+            }
+            format!("error: {name} was stopped after {limit} seconds")
+        }
     }
+}
+
+/// The log index the next entry this turn logs will get, counting what a checked turn holds.
+fn next_id(engine: &Engine) -> u64 {
+    let ahead: u64 = engine.hold.lock().expect("hold lock poisoned").as_ref().map_or(0, |held| held.iter().map(|h| if h.kind == Kind::Echo { 1 } else { crate::log::paginate(&h.text).len() as u64 }).sum());
+    engine.mem().log.len() + ahead
 }
 
 /// How a turn that did not fail ended.
@@ -613,7 +642,7 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
         if !parts {
             (p.text(), p.text())
         } else if images.on() {
-            let built = crate::images::build(images, &engine.scratch, p, pics);
+            let built = crate::images::build(images, &engine.scratch, p, pics, crate::images::TURN_INTRO);
             copies.extend(built.files);
             (built.json, built.text)
         } else {
@@ -705,14 +734,23 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
                 break;
             }
             let mut next = String::new();
+            let mut pics = Vec::new();
             if broken {
                 next += BROKEN_CALL;
             }
             for c in &calls {
                 log(engine, tx, Kind::Tool, &c.log_text(), &r.run_id)?;
-                let out = answer(engine, c);
+                let out = answer(engine, c).await;
+                let id = next_id(engine);
                 log(engine, tx, Kind::Echo, &out, &r.run_id)?;
-                next += &format!("<result call=\"{}\">\n{}\n</result>\n", c.label(), crate::log::clip(&out));
+                let mut shown = crate::log::clip(&out);
+                if images.on() && matches!(c, ToolCall::Ext { .. }) {
+                    // A command's pictures are named, checked and sent as those of a message are.
+                    let (labelled, mine) = crate::images::label(&shown, id);
+                    shown = labelled;
+                    pics.extend(mine);
+                }
+                next += &format!("<result call=\"{}\">\n{}\n</result>\n", c.label(), shown);
             }
             // With hooks, a message sent meanwhile waits for the next turn, so the gate sees it.
             let queued: Vec<(String, Option<String>)> = if engine.cfg.hooks.any() { Vec::new() } else { engine.inbox.lock().expect("inbox lock poisoned").drain(..).collect() };
@@ -722,8 +760,15 @@ async fn run_turn(engine: &Arc<Engine>, batch: &[(String, Option<String>)], tx: 
                 let q = if engine.cfg.images.on() { crate::images::label(&q, logged[0].i).0 } else { q };
                 next += &format!("The user sent this while you worked:\n{q}\n");
             }
-            let file = write_prompt(engine, &next)?;
-            (result, skip) = start(engine, tx, &next, aop.resume(&r.run_id, &file, engine.cfg.turn.timeout)).await;
+            let (body, text, with_parts) = if pics.is_empty() {
+                (next.clone(), next, false)
+            } else {
+                let built = crate::images::build(images, &engine.scratch, &crate::memory::Prompt(vec![(next, false)]), &pics, crate::images::RESULT_INTRO);
+                copies.extend(built.files);
+                (built.json, built.text, true)
+            };
+            let file = write_prompt(engine, &body)?;
+            (result, skip) = start(engine, tx, &text, aop.resume(&r.run_id, &file, with_parts, engine.cfg.turn.timeout)).await;
             let _ = std::fs::remove_file(&file);
         }
         let Some(program) = &check else { break outcome.map(|()| Ended::Done) };
@@ -1304,6 +1349,85 @@ mod tests {
         assert_eq!(runs[3]["image_after"], json!(["[picture 0.1]\n", "[picture 7.2]\n"]), "recent = 1 keeps one earlier picture");
         assert!(third.contains("[picture 7.1] cannot be shown: it is not an attachment this chat received."), "{third}");
         assert!(texts(&e)[0].contains(&at("a.png")), "the log keeps the path");
+    }
+
+    /// A command program: shell that runs `body` with the profile directory as $1 and the argument as $2.
+    fn command(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn pictures_in_a_command_result_reach_the_model_with_that_result() {
+        let fake = FakeAop::new(json!({"turn_replies": ["Opening it.\nshow(the link)", "A red square.", "Still red."]}));
+        let d = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        std::fs::write(inbox.path().join("a.png"), PNG).unwrap();
+        let mut cfg = Config::default();
+        cfg.aop_bin = fake.aop().bin;
+        cfg.turn.raw = true;
+        cfg.images.dirs = vec![inbox.path().to_owned()];
+        let a = inbox.path().join("a.png").display().to_string();
+        cfg.turn.commands.insert("show".into(), command(d.path(), "show", &format!("echo 'page title'; echo '[attached image/png: {a}]'; echo '[attached image/png: /etc/hostname]'")));
+        let e = Engine::open(&d.path().join("p"), cfg).unwrap();
+        say_all(&e, &["what is on this page?", "and now?"]).await;
+        let calls: Vec<_> = fake.calls().into_iter().filter(|c| c["cmd"] != "cleanup").collect();
+        let resume = &calls[1];
+        assert_eq!(resume["cmd"], "resume");
+        let prompt = resume["prompt"].as_str().unwrap();
+        assert!(prompt.starts_with("<result call=\"show the link\">\npage title\n[picture 3.1]\n[picture 3.2]\n"), "{prompt}");
+        assert!(prompt.contains("The pictures in the results above") && prompt.contains("[picture 3.2] cannot be shown: it is not an attachment this chat received."), "{prompt}");
+        assert!(!prompt.contains(&a) && !prompt.contains("/etc/hostname"), "{prompt}");
+        let png: String = PNG.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(resume["image_bytes"], json!([png]));
+        let later = calls[2]["prompt"].as_str().unwrap();
+        assert!(later.contains("3|echo: page title\n[picture 3.1]\n[picture 3.2]\n") && !later.contains(&a), "the history names them too: {later}");
+        assert!(texts(&e)[3].contains(&a), "the log keeps the paths");
+    }
+
+    #[tokio::test]
+    async fn a_command_past_its_time_limit_is_stopped_with_everything_it_started() {
+        let fake = FakeAop::new(json!({"turn_replies": ["slow(x)", "It timed out."]}));
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.aop_bin = fake.aop().bin;
+        cfg.turn.command_timeout = 1;
+        let marker = d.path().join("survived");
+        cfg.turn.commands.insert("slow".into(), command(d.path(), "slow", &format!("(sleep 3; touch '{}') & sleep 30", marker.display())));
+        let e = Engine::open(&d.path().join("p"), cfg).unwrap();
+        let started = std::time::Instant::now();
+        say_all(&e, &["go"]).await;
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(texts(&e).contains(&"error: slow was stopped after 1 seconds".to_owned()), "{:?}", texts(&e));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!marker.exists(), "a process the command started was left running");
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_while_a_command_runs_is_queued_at_once() {
+        let fake = FakeAop::new(json!({"turn_replies": ["slow(x)", "Done.", "Next."]}));
+        let d = tempfile::tempdir().unwrap();
+        let (started, done) = (d.path().join("started"), d.path().join("done"));
+        let mut cfg = Config::default();
+        cfg.aop_bin = fake.aop().bin;
+        cfg.turn.commands.insert("slow".into(), command(d.path(), "slow", &format!("touch '{}'; sleep 3; touch '{}'; echo finished", started.display(), done.display())));
+        let e = Engine::open(&d.path().join("p"), cfg).unwrap();
+        let (tx, rx) = unbounded_channel();
+        let first = tokio::spawn(say(e.clone(), "go".into(), None, tx));
+        // This test runs on one thread: a command that blocked it would finish before this loop saw it start.
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (tx2, rx2) = unbounded_channel();
+        say(e.clone(), "meanwhile".into(), None, tx2).await.unwrap();
+        assert_eq!(collect(rx2).await, [TurnEvent::Queued, TurnEvent::Done]);
+        assert!(!done.exists(), "the message waited for the command");
+        first.await.unwrap().unwrap();
+        collect(rx).await;
+        assert!(texts(&e).contains(&"finished\n".to_owned()));
     }
 
     #[tokio::test]

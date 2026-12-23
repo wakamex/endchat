@@ -109,8 +109,9 @@ pub fn run_argv(a: &RunArgs) -> Vec<String> {
     v
 }
 
-pub fn resume_argv(run_id: &str, prompt_file: &Path, timeout: u64) -> Vec<String> {
-    ["resume", "--prompt-file", &prompt_file.display().to_string(), "--timeout", &timeout.to_string(), "--json", run_id].map(String::from).into()
+/// With `parts`, the prompt file is an `--prompt-parts` list.
+pub fn resume_argv(run_id: &str, prompt_file: &Path, parts: bool, timeout: u64) -> Vec<String> {
+    ["resume", if parts { "--prompt-parts" } else { "--prompt-file" }, &prompt_file.display().to_string(), "--timeout", &timeout.to_string(), "--json", run_id].map(String::from).into()
 }
 
 pub fn parse_result(stdout: &str) -> Result<AopResult> {
@@ -152,8 +153,8 @@ impl Aop {
         self.exec(&run_argv(args), args.timeout, env).await
     }
 
-    pub async fn resume(&self, run_id: &str, prompt_file: &Path, timeout: u64) -> Result<AopResult> {
-        self.exec(&resume_argv(run_id, prompt_file, timeout), timeout, &[]).await
+    pub async fn resume(&self, run_id: &str, prompt_file: &Path, parts: bool, timeout: u64) -> Result<AopResult> {
+        self.exec(&resume_argv(run_id, prompt_file, parts, timeout), timeout, &[]).await
     }
 
     /// Discard a finished run's private runtime. Best effort: a failure only leaves disk in use.
@@ -201,7 +202,7 @@ mod tests {
         assert!(run_argv(&host).join(" ").ends_with("--profile host --workdir /code/x --native-state --prompt-parts /p/task.txt --timeout 120 --json"));
         let pinned = RunArgs { claude_settings: Some(r#"{"enabledPlugins":{"cc-plugin-easel@builtin":false}}"#.into()), ..host.clone() };
         assert!(run_argv(&pinned).join(" ").contains(r#"--native-state --claude-settings {"enabledPlugins":{"cc-plugin-easel@builtin":false}} --prompt-parts"#));
-        assert_eq!(resume_argv("abc", Path::new("/p/r.txt"), 60).join(" "), "resume --prompt-file /p/r.txt --timeout 60 --json abc");
+        assert_eq!(resume_argv("abc", Path::new("/p/r.txt"), false, 60).join(" "), "resume --prompt-file /p/r.txt --timeout 60 --json abc");
     }
 
     #[test]

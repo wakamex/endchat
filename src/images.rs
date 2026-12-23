@@ -109,7 +109,12 @@ pub struct Built {
 /// `prompt` followed, when there are any, by `pics`, each after a text part naming it. A picture
 /// that cannot be loaded is a short remark. Each one shown is a private copy, written to `scratch`,
 /// of the bytes that were checked, so the file AOP reads is the file endchat checked.
-pub fn build(cfg: &Images, scratch: &Path, prompt: &Prompt, pics: &[Pic]) -> Built {
+/// What a turn's pictures section says before its pictures.
+pub const TURN_INTRO: &str = "The pictures attached to the newest messages and the last few before them, each after its name. Older pictures are only mentioned by name.";
+/// What the pictures section of tool results says before its pictures.
+pub const RESULT_INTRO: &str = "The pictures in the results above, each after its name.";
+
+pub fn build(cfg: &Images, scratch: &Path, prompt: &Prompt, pics: &[Pic], intro: &str) -> Built {
     let mut parts = prompt.parts_values();
     let mut text = prompt.text();
     let mut files = Vec::new();
@@ -118,7 +123,7 @@ pub fn build(cfg: &Images, scratch: &Path, prompt: &Prompt, pics: &[Pic]) -> Bui
         parts.push(json!({"text": t}));
     };
     if !pics.is_empty() {
-        say(&mut parts, "\n<pictures>\nThe pictures attached to the newest messages and the last few before them, each after its name. Older pictures are only mentioned by name.\n".into());
+        say(&mut parts, format!("\n<pictures>\n{intro}\n"));
         for p in pics {
             let copied = load(cfg, &p.path, edge_limit(pics.len())).and_then(|(bytes, ext)| {
                 let copy = scratch.join(format!("picture-{}-{}.{ext}", std::process::id(), crate::util::now_iso().replace([':', '-'], "") + &format!("-{}", files.len())));
@@ -193,7 +198,7 @@ pub mod tests {
         assert!(load(&Images { max_bytes: 5, ..cfg.clone() }, &at("ok.png"), 8000).is_err());
         let prompt = Prompt(vec![("history".into(), true), ("tail".into(), false)]);
         let pics = [Pic { name: "picture 3.1".into(), path: at("ok.png") }, Pic { name: "picture 4.1".into(), path: at("link.png") }];
-        let built = build(&cfg, &scratch, &prompt, &pics);
+        let built = build(&cfg, &scratch, &prompt, &pics, TURN_INTRO);
         assert!(!built.json.contains(&inbox.display().to_string()), "no attachment path reaches AOP or the model: {}", built.json);
         let parts: Vec<Value> = serde_json::from_str(&built.json).unwrap();
         assert_eq!(parts[..2], [json!({"text": "history", "cache": true}), json!({"text": "tail"})]);
@@ -204,7 +209,7 @@ pub mod tests {
         assert_eq!(std::fs::read(images[0]).unwrap(), PNG, "the copy holds the checked bytes");
         assert_eq!(built.text, parts.iter().filter_map(|p| p.get("text")?.as_str()).collect::<String>(), "the text is what AOP records as the prompt");
         assert!(built.text.contains("[picture 4.1] cannot be shown: it is not an attachment this chat received."));
-        let none = build(&cfg, &scratch, &prompt, &[]);
+        let none = build(&cfg, &scratch, &prompt, &[], TURN_INTRO);
         assert_eq!((none.json, none.text), (prompt.parts_json(), prompt.text()), "without pictures the prompt is unchanged");
     }
 }
