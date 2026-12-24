@@ -62,6 +62,9 @@ impl ToolCall {
     }
 }
 
+/// Stands for a line break inside a command's argument, so that every call is one line. It is a private-use character.
+const BREAK: &str = "\u{E000}";
+
 /// A line that is exactly one call, optionally in backticks.
 fn parse_line(line: &str, cmds: &[String]) -> Option<ToolCall> {
     let t = line.trim().trim_matches('`').trim();
@@ -72,7 +75,7 @@ fn parse_line(line: &str, cmds: &[String]) -> Option<ToolCall> {
             None if rest.starts_with(' ') => rest,
             None => continue,
         };
-        return Some(ToolCall::Ext { name: name.clone(), arg: arg.trim().to_owned() });
+        return Some(ToolCall::Ext { name: name.clone(), arg: arg.trim().replace(BREAK, "\n") });
     }
     let (name, rest) = t.split_once('(')?;
     let args: Vec<u64> = rest.strip_suffix(')')?.split(',').map(|a| a.trim().parse().ok()).collect::<Option<_>>()?;
@@ -85,7 +88,8 @@ fn parse_line(line: &str, cmds: &[String]) -> Option<ToolCall> {
 }
 
 /// The reply with XML-style calls (`<invoke name="zoom"><parameter name="id">3</parameter>...`) rewritten
-/// as call lines, which some replies use instead of the prompt's syntax.
+/// as call lines, which some replies use instead of the prompt's syntax, and a command whose argument runs over
+/// several lines joined into one.
 fn normalize(text: &str, cmds: &[String]) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -110,13 +114,37 @@ fn normalize(text: &str, cmds: &[String]) -> String {
             }
             ("date", Some(id)) => out += &format!("\ndate({id})\n"),
             (n, _) if cmds.iter().any(|c| c == n) => {
-                out += &format!("\n{n}({})\n", args.iter().map(|(_, v)| *v).collect::<Vec<_>>().join(" "));
+                out += &format!("\n{n}({})\n", args.iter().map(|(_, v)| v.replace('\n', BREAK)).collect::<Vec<_>>().join(" "));
             }
             _ => out += "\n<invoke>\n",
         }
         rest = after;
     }
-    out + rest
+    join_long_call(out + rest, cmds)
+}
+
+/// A command call whose first line leaves a bracket open takes in the rest of the reply, joined into one line, since
+/// only the reply's end tells which closing bracket is the call's. It is a call when the reply ends with `)` and no
+/// later line starts another call. Otherwise the joined line ends in a break, which no call does, so all of it is one
+/// broken call, which the model is asked to write again, and none of it is kept as the reply.
+fn join_long_call(text: String, cmds: &[String]) -> String {
+    let mut from = 0;
+    for line in text.split_inclusive('\n') {
+        if starts_call(line, cmds) && line.matches('(').count() > line.matches(')').count() {
+            let start = from + line.len() - line.trim_start().trim_start_matches('`').len();
+            let end = text.trim_end().trim_end_matches('`').trim_end();
+            let closed = end.ends_with(')') && !text[from + line.len()..].lines().any(|l| starts_call(l, cmds));
+            let call = end.get(start..).unwrap_or_default().replace('\n', BREAK);
+            return format!("{}{call}{}", &text[..from], if closed { "" } else { BREAK });
+        }
+        from += line.len();
+    }
+    text
+}
+
+fn starts_call(line: &str, cmds: &[String]) -> bool {
+    let t = line.trim_start().trim_start_matches('`');
+    cmds.iter().any(|name| t.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('(')))
 }
 
 pub fn parse_calls(text: &str, cmds: &[String]) -> Vec<ToolCall> {
@@ -124,25 +152,25 @@ pub fn parse_calls(text: &str, cmds: &[String]) -> Vec<ToolCall> {
 }
 
 /// A leftover tool-call fragment that parsed to nothing.
-fn is_fragment(line: &str) -> bool {
+fn is_fragment(line: &str, cmds: &[String]) -> bool {
     let t = line.trim_start();
-    t.starts_with("<invoke") || t.starts_with("</invoke") || t.starts_with("<parameter")
+    t.starts_with("<invoke") || t.starts_with("</invoke") || t.starts_with("<parameter") || (starts_call(line, cmds) && parse_line(line, cmds).is_none())
 }
 
 /// The reply has a tool call that could not be read.
 pub fn has_broken_call(text: &str, cmds: &[String]) -> bool {
-    normalize(text, cmds).lines().any(is_fragment)
+    normalize(text, cmds).lines().any(|l| is_fragment(l, cmds))
 }
 
 /// The reply without its call lines.
 pub fn strip_calls(text: &str, cmds: &[String]) -> String {
-    normalize(text, cmds).lines().filter(|l| parse_line(l, cmds).is_none() && !is_fragment(l)).collect::<Vec<_>>().join("\n").trim().to_owned()
+    normalize(text, cmds).lines().filter(|l| parse_line(l, cmds).is_none() && !is_fragment(l, cmds)).collect::<Vec<_>>().join("\n").trim().to_owned()
 }
 
 /// Repeated with every message, where the model is least likely to skip it.
 const TAIL_NOTE: &str = "note: the view lines are summaries. Zoom to the original messages before you answer anything about the chat, and do not answer from the lines alone.";
 
-const BROKEN_CALL: &str = "Your last reply held a tool call that could not be read. Write each call alone on a line, in the form the system prompt shows, then answer the user once you have what you need.\n";
+const BROKEN_CALL: &str = "Your last reply held a tool call that could not be read. Write each call alone on a line, in the form the system prompt shows; a call whose argument runs over several lines must close its bracket at the very end of the reply. Then answer the user once you have what you need.\n";
 
 fn cmds(engine: &Engine) -> Vec<String> {
     engine.cfg.turn.commands.keys().cloned().collect()
@@ -981,6 +1009,31 @@ mod tests {
         assert_eq!(ext("sch", "-A 1 x").log_text(), r#"sch "-A 1 x""#);
     }
 
+    #[test]
+    fn a_command_argument_may_run_over_several_lines() {
+        let cmds = ["post".to_owned()];
+        let ext = |a: &str| ToolCall::Ext { name: "post".into(), arg: a.into() };
+        let long = "Hi (all).\n\n1. One (first)\n2. Two";
+        for text in [format!("post({long})"), format!("```\npost({long})\n```\n"), format!("`post({long})`")] {
+            assert_eq!(parse_calls(&text, &cmds), [ext(long)], "{text}");
+            assert!(!has_broken_call(&text, &cmds));
+        }
+        assert_eq!(strip_calls(&format!("Telling them.\npost({long})"), &cmds), "Telling them.");
+        assert_eq!(parse_calls("post(one)\npost(two)", &cmds), [ext("one"), ext("two")]);
+        assert_eq!(parse_calls("post(a smile :))\nDone (really)", &cmds), [ext("a smile :)")]);
+        let xml = "<invoke name=\"post\"><parameter name=\"text\">a\nb</parameter></invoke>\n<invoke name=\"post\"><parameter name=\"text\">c</parameter></invoke>";
+        assert_eq!(parse_calls(xml, &cmds), [ext("a\nb"), ext("c")]);
+        // Without its end it is a broken call, which the model is asked to write again, and none of it is something it says.
+        for broken in ["post(Hi.\n\nMore", "post(a\nb)\nSent!", "post(a\nb)\npost(c)", "```\npost(a\nb\n```"] {
+            assert!(has_broken_call(broken, &cmds), "{broken}");
+            assert!(parse_calls(broken, &cmds).is_empty(), "{broken}");
+            if !broken.starts_with('`') {
+                assert_eq!(strip_calls(&format!("Telling them.\n{broken}"), &cmds), "Telling them.", "{broken}");
+            }
+        }
+        assert!(!has_broken_call("I post (often) here.\nposts(x", &cmds));
+    }
+
     fn engine(fake: &FakeAop, dir: &std::path::Path) -> Arc<Engine> {
         let mut cfg = Config::default();
         cfg.aop_bin = fake.aop().bin;
@@ -1428,6 +1481,25 @@ mod tests {
         first.await.unwrap().unwrap();
         collect(rx).await;
         assert!(texts(&e).contains(&"finished\n".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_long_call_left_open_is_asked_for_again_and_never_logged_as_a_reply() {
+        let fake = FakeAop::new(json!({"turn_replies": ["Sending.\npost(Dear Ann,\n\nthe secret part", "post(Dear Ann,\n\nthe secret part.)", "Sent."]}));
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.aop_bin = fake.aop().bin;
+        cfg.turn.raw = true;
+        let got = d.path().join("got");
+        cfg.turn.commands.insert("post".into(), command(d.path(), "post", &format!("printf '%s' \"$2\" > '{}'; echo posted", got.display())));
+        let e = Engine::open(&d.path().join("p"), cfg).unwrap();
+        say_all(&e, &["tell Ann"]).await;
+        let mut m = e.mem();
+        let agent: Vec<String> = (0..m.log.len()).map(|i| m.log.get(i).unwrap()).filter(|m| m.kind == Kind::Agent).map(|m| m.text).collect();
+        drop(m);
+        assert_eq!(agent, ["Sending.", "Sent."]);
+        assert_eq!(std::fs::read_to_string(&got).unwrap(), "Dear Ann,\n\nthe secret part.");
+        assert!(fake.calls()[1]["prompt"].as_str().unwrap().starts_with("Your last reply held a tool call that could not be read."));
     }
 
     #[tokio::test]

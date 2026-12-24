@@ -72,7 +72,8 @@ stub_sessions = false   # with native: stub the history in each turn's Claude Co
 # claude_settings = { includeGitInstructions = false }   # Claude Code settings for every turn (aop --claude-settings)
 # task = "lane-ahc047"   # with a worktree profile such as edit: every turn runs in this one AOP task
 
-[turn.commands]      # extra text tools: a reply line `name(ARG)` or `name ARG` runs `program PROFILE_DIR ARG`
+[turn.commands]      # extra text tools: a reply line `name(ARG)` or `name ARG` runs `program PROFILE_DIR ARG`;
+                     # `name(` may run over several lines when its `)` ends the reply, and one left open is a broken call
 # search = "/path/to/search_tool"
 
 [limits]
